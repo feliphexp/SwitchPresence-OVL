@@ -89,6 +89,8 @@ bool resolveIpv4ViaUdpDns(const std::string& host, const char* dnsServerIp, stru
 
     int udp = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (udp < 0) return false;
+    int uflags = fcntl(udp, F_GETFL, 0);
+    fcntl(udp, F_SETFL, uflags | O_NONBLOCK);
 
     struct sockaddr_in srv{};
     srv.sin_family = AF_INET;
@@ -106,7 +108,7 @@ bool resolveIpv4ViaUdpDns(const std::string& host, const char* dnsServerIp, stru
     struct pollfd pfd{};
     pfd.fd = udp;
     pfd.events = POLLIN;
-    if (poll(&pfd, 1, 3000) <= 0) {
+    if (poll(&pfd, 1, 2500) <= 0) {
         ::close(udp);
         return false;
     }
@@ -182,19 +184,31 @@ void WsClient::close()
     rxPos_ = 0;
 }
 
-bool WsClient::connect(const std::string& host, int port, const std::string& path, std::string& errOut)
+bool WsClient::connect(const std::string& host, int port, const std::string& path, std::string& errOut,
+                       StepCallback stepCb, void* stepCtx)
 {
     close();
 
-    // 1. Resolve DNS via getaddrinfo (com SM aberto p/ sfdnsres!) + fallback UDP DNS (1.1.1.1 / 8.8.8.8)
+    auto reportStep = [&](const char* msg) {
+        if (stepCb) stepCb(msg, stepCtx);
+    };
+
+    // 1. Resolve DNS: tenta UDP direto (1.1.1.1 / 8.8.8.8, ~20ms com timeout rigido) primeiro,
+    // depois fallback para getaddrinfo (sfdnsres com SM ativo).
+    reportStep("1/5 Resolvendo DNS...");
     struct sockaddr_in targetAddr{};
     targetAddr.sin_family = AF_INET;
     targetAddr.sin_port = htons(static_cast<uint16_t>(port));
     bool resolved = false;
     int lastGaiRc = 0;
 
-    bool smForDns = R_SUCCEEDED(smInitialize());
-    {
+    if (resolveIpv4ViaUdpDns(host, "1.1.1.1", targetAddr.sin_addr) ||
+        resolveIpv4ViaUdpDns(host, "8.8.8.8", targetAddr.sin_addr)) {
+        resolved = true;
+    }
+
+    if (!resolved) {
+        bool smForDns = R_SUCCEEDED(smInitialize());
         struct addrinfo hints{};
         hints.ai_family = AF_INET;
         hints.ai_socktype = SOCK_STREAM;
@@ -209,14 +223,7 @@ bool WsClient::connect(const std::string& host, int port, const std::string& pat
             resolved = true;
         }
         if (res) freeaddrinfo(res);
-    }
-    if (smForDns) smExit();
-
-    if (!resolved) {
-        if (resolveIpv4ViaUdpDns(host, "1.1.1.1", targetAddr.sin_addr) ||
-            resolveIpv4ViaUdpDns(host, "8.8.8.8", targetAddr.sin_addr)) {
-            resolved = true;
-        }
+        if (smForDns) smExit();
     }
 
     if (!resolved) {
@@ -227,6 +234,7 @@ bool WsClient::connect(const std::string& host, int port, const std::string& pat
     }
 
     // 2. Abre TCP com timeout nao-bloqueante (8s)
+    reportStep("2/5 Conectando TCP...");
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         errOut = "socket() falhou";
@@ -260,9 +268,9 @@ bool WsClient::connect(const std::string& host, int port, const std::string& pat
 
     sockfd_ = fd;
 
-    // 3. Cria contexto e conexao TLS nativa do Switch (ssl:s)
-    u32 tlsVer = hosversionAtLeast(11, 0, 0) ? (SslVersion_TlsV12 | SslVersion_TlsV13) : SslVersion_Auto;
-    Result rc = sslCreateContext(&sslCtx_, tlsVer);
+    // 3. Cria contexto e conexao TLS nativa do Switch (exata ordem do switch-curl libnx backend)
+    reportStep("3/5 Handshake TLS...");
+    Result rc = sslCreateContext(&sslCtx_, SslVersion_Auto);
     if (R_FAILED(rc)) {
         char buf[64];
         std::snprintf(buf, sizeof(buf), "sslCreateContext 0x%X", static_cast<unsigned int>(rc));
@@ -283,8 +291,6 @@ bool WsClient::connect(const std::string& host, int port, const std::string& pat
     sslConnOpen_ = true;
 
     sslConnectionSetOption(&sslConn_, SslOptionType_DoNotCloseSocket, true);
-    sslConnectionSetOption(&sslConn_, SslOptionType_SkipDefaultVerify, true);
-    sslConnectionSetVerifyOption(&sslConn_, 0);
 
     int outFd = socketSslConnectionSetSocketDescriptor(&sslConn_, sockfd_);
     if (outFd < 0 && errno != ENOENT) {
@@ -300,6 +306,9 @@ bool WsClient::connect(const std::string& host, int port, const std::string& pat
         return false;
     }
 
+    sslConnectionSetOption(&sslConn_, SslOptionType_SkipDefaultVerify, true);
+    sslConnectionSetVerifyOption(&sslConn_, 0);
+    sslConnectionSetSessionCacheMode(&sslConn_, SslSessionCacheMode_None);
     sslConnectionSetIoMode(&sslConn_, SslIoMode_NonBlocking);
 
     // 4. TLS Handshake (ate 10s)
@@ -307,7 +316,7 @@ bool WsClient::connect(const std::string& host, int port, const std::string& pat
     while (true) {
         rc = sslConnectionDoHandshake(&sslConn_, nullptr, nullptr, nullptr, 0);
         if (R_SUCCEEDED(rc)) break;
-        if (rc == kSslWouldBlock) {
+        if (R_VALUE(rc) == kSslWouldBlock) {
             if (nowMs() >= hsDeadline) {
                 errOut = "TLS handshake timeout";
                 close();
@@ -326,6 +335,7 @@ bool WsClient::connect(const std::string& host, int port, const std::string& pat
     }
 
     // 5. Envia HTTP/1.1 Upgrade WebSocket
+    reportStep("4/5 Upgrade WebSocket...");
     uint8_t keyRaw[16];
     fillRandomBytes(keyRaw, sizeof(keyRaw));
     std::string wsKey = base64Encode(keyRaw, sizeof(keyRaw));
@@ -398,7 +408,7 @@ bool WsClient::sendRawAll(const uint8_t* data, size_t len, int timeoutMs)
             sentTotal += written;
             continue;
         }
-        if (rc == kSslWouldBlock) {
+        if (R_VALUE(rc) == kSslWouldBlock) {
             uint64_t cur = nowMs();
             if (cur >= deadline) return false;
             u32 outEv = 0;
@@ -432,7 +442,7 @@ int WsClient::recvRawSome(uint8_t* dst, size_t maxLen, int timeoutMs)
     if (R_SUCCEEDED(rc)) {
         return (nread == 0) ? -1 : static_cast<int>(nread);
     }
-    if (rc != kSslWouldBlock) {
+    if (R_VALUE(rc) != kSslWouldBlock) {
         return -1;
     }
 
@@ -451,7 +461,7 @@ int WsClient::recvRawSome(uint8_t* dst, size_t maxLen, int timeoutMs)
     if (R_SUCCEEDED(rc)) {
         return (nread == 0) ? -1 : static_cast<int>(nread);
     }
-    if (rc == kSslWouldBlock) return 0;
+    if (R_VALUE(rc) == kSslWouldBlock) return 0;
     return -1;
 }
 

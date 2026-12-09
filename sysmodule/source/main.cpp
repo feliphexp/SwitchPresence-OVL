@@ -312,9 +312,18 @@ int main(int argc, char* argv[])
             lastReadyReported = false;
             writeStatus(false, "Conectando Discord...", accountLabel, currentGame);
 
+            struct StepCtx {
+                const std::string* account;
+                const sp::ActiveGameInfo* game;
+            } sctx{ &accountLabel, &currentGame };
+            auto stepCb = [](const char* step, void* raw) {
+                auto* ctx = static_cast<StepCtx*>(raw);
+                writeStatus(false, "Conectando Discord...", *ctx->account, *ctx->game, step);
+            };
+
             std::string err;
             bool authFailed = false;
-            if (gateway.connectAndIdentify(activeToken, currentGame, cfg.showHomeMenu, gameStartTime, err, authFailed)) {
+            if (gateway.connectAndIdentify(activeToken, currentGame, cfg.showHomeMenu, gameStartTime, err, authFailed, stepCb, &sctx)) {
                 backoffMs = 5000;
                 authFailedLock = false;
                 writeStatus(true, "Conectado (Perfil)", accountLabel, currentGame);

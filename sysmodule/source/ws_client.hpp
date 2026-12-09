@@ -23,7 +23,10 @@ public:
     WsClient(const WsClient&) = delete;
     WsClient& operator=(const WsClient&) = delete;
 
-    bool connect(const std::string& host, int port, const std::string& path, std::string& errOut);
+    using StepCallback = void (*)(const char* step, void* ctx);
+
+    bool connect(const std::string& host, int port, const std::string& path, std::string& errOut,
+                 StepCallback stepCb = nullptr, void* stepCtx = nullptr);
     void close();
     bool isOpen() const { return open_; }
 

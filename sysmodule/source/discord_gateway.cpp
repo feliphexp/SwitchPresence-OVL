@@ -138,7 +138,9 @@ bool DiscordGateway::connectAndIdentify(
     bool showHomeMenu,
     std::time_t gameStartTime,
     std::string& errOut,
-    bool& outAuthFailed)
+    bool& outAuthFailed,
+    WsClient::StepCallback stepCb,
+    void* stepCtx)
 {
     disconnect();
     outAuthFailed = false;
@@ -148,11 +150,12 @@ bool DiscordGateway::connectAndIdentify(
         return false;
     }
 
-    if (!ws_.connect("gateway.discord.gg", 443, "/?v=9&encoding=json", errOut)) {
+    if (!ws_.connect("gateway.discord.gg", 443, "/?v=9&encoding=json", errOut, stepCb, stepCtx)) {
         return false;
     }
 
     // 1. Aguarda OP 10 (HELLO) com heartbeat_interval
+    if (stepCb) stepCb("5/5 Login Discord...", stepCtx);
     std::string head, tail;
     bool truncated = false;
     uint16_t closeCode = 0;

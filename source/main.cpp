@@ -95,7 +95,7 @@ public:
 
     tsl::elm::Element* createUI() override
     {
-        auto* frame = new tsl::elm::OverlayFrame("SwitchPresence-OVL", "v2.1.1  •  Perfil Discord + CardsNX");
+        auto* frame = new tsl::elm::OverlayFrame("SwitchPresence-OVL", "v2.1.2  •  Perfil Discord + CardsNX");
         auto* list = new tsl::elm::List();
 
         // 1. Painel de status ao vivo (zero alocacoes no draw a 60 FPS)
@@ -316,8 +316,14 @@ private:
         if (sp::loadSysmoduleStatus(st) && st.valid) {
             uiSysConnected_ = st.connected;
             uiSysLine_ = "Perfil: " + sp::truncateUi(st.state, 30);
-            if (!st.detail.empty() && !g_worker.isBusy()) {
-                uiDetailLine_ = sp::truncateUi(st.detail, 38);
+            if (!g_worker.isBusy()) {
+                if (!st.detail.empty()) {
+                    uiDetailLine_ = sp::truncateUi(st.detail, 38);
+                } else if (st.connected) {
+                    uiDetailLine_ = "Exibindo: " + sp::truncateUi(st.game, 28);
+                } else {
+                    uiDetailLine_ = "";
+                }
             }
         } else {
             uiSysConnected_ = false;
@@ -344,9 +350,14 @@ private:
         uiAccFound_ = acc.found;
         uiAccLine_ = sp::truncateUi(acc.safeUiSummary(), 38);
 
-        std::string workerStatus = g_worker.getStatusText();
-        if (!workerStatus.empty() && workerStatus != "Pronto") {
-            uiDetailLine_ = sp::truncateUi(workerStatus, 38);
+        if (g_worker.state() == sp::WorkerState::SendingOnline ||
+            g_worker.state() == sp::WorkerState::SendingOffline ||
+            g_worker.getLastResult().httpCode != 0 ||
+            g_worker.getLastResult().curlCode != 0) {
+            std::string workerStatus = g_worker.getStatusText();
+            if (!workerStatus.empty() && workerStatus != "Pronto") {
+                uiDetailLine_ = sp::truncateUi(workerStatus, 38);
+            }
         }
 
         refreshSysmoduleStatusOnly();

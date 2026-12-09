@@ -26,7 +26,9 @@ public:
                             bool showHomeMenu,
                             std::time_t gameStartTime,
                             std::string& errOut,
-                            bool& outAuthFailed);
+                            bool& outAuthFailed,
+                            WsClient::StepCallback stepCb = nullptr,
+                            void* stepCtx = nullptr);
 
     GatewayTickResult pollAndMaintain(int timeoutMs, std::string& errOut);
 
