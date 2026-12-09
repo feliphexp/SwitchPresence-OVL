@@ -11,12 +11,15 @@ namespace sp {
 
 namespace {
 
+// Aplicacao publica de Rich Presence do Nintendo Switch (ja contem o logo oficial do Nintendo Switch no CDN do Discord!)
+constexpr const char* kSwitchDiscordAppId = "637692124539650048";
+constexpr const char* kSwitchLogoAssetId  = "637734623694028833";  // "online_logo" oficial do Nintendo Switch
+
 uint64_t monoMs()
 {
     return armTicksToNs(armGetSystemTick()) / 1000000ULL;
 }
 
-// Extrai numero inteiro de uma chave JSON simples (ex: "op":10, "heartbeat_interval":41250, "s":1)
 bool extractJsonInt(const std::string& text, const char* key, int64_t& out)
 {
     std::string needle = std::string("\"") + key + "\"";
@@ -46,6 +49,33 @@ bool extractJsonInt(const std::string& text, const char* key, int64_t& out)
     return false;
 }
 
+bool extractJsonString(const std::string& text, const char* key, std::string& out)
+{
+    std::string needle = std::string("\"") + key + "\"";
+    size_t pos = text.find(needle);
+    if (pos == std::string::npos) return false;
+    size_t colon = text.find(':', pos + needle.size());
+    if (colon == std::string::npos) return false;
+    size_t q1 = text.find('"', colon + 1);
+    if (q1 == std::string::npos) return false;
+    size_t p = q1 + 1;
+    std::string val;
+    while (p < text.size()) {
+        if (text[p] == '\\' && p + 1 < text.size()) {
+            val.push_back(text[p + 1]);
+            p += 2;
+            continue;
+        }
+        if (text[p] == '"') {
+            out = val;
+            return true;
+        }
+        val.push_back(text[p]);
+        ++p;
+    }
+    return false;
+}
+
 bool containsDispatchType(const std::string& head, const std::string& tail, const char* eventName)
 {
     std::string pat1 = std::string("\"t\":\"") + eventName + "\"";
@@ -67,31 +97,80 @@ void DiscordGateway::disconnect()
     nextHeartbeatMs_ = 0;
 }
 
-std::string DiscordGateway::buildPresenceObject(const ActiveGameInfo& game, bool showHomeMenu, std::time_t gameStartTime) const
+std::string DiscordGateway::resolveLargeImageAsset(const ActiveGameInfo& game)
 {
-    if (game.isHomeMenu && !showHomeMenu) {
-        return "{\"since\":0,\"activities\":[],\"status\":\"online\",\"afk\":false}";
+    if (game.isHomeMenu || game.titleIdHex.size() != 16) {
+        return kSwitchLogoAssetId;
+    }
+    if (cachedAssetProgramId_ == game.programId && !cachedLargeImage_.empty()) {
+        return cachedLargeImage_;
     }
 
-    std::string actName = game.isHomeMenu ? "Nintendo Switch" : game.gameName;
-    std::string details = game.isHomeMenu ? "Home Menu" : "Nintendo Switch";
-    std::string state   = game.isHomeMenu ? "Menu Principal" : game.publisher;
+    // Busca a capa/icone oficial do jogo no tinfoil.media via Discord external-assets (mp:external/...)
+    std::string iconUrl = "https://tinfoil.media/ti/" + game.titleIdHex + "/256/256/";
+    std::string reqBody = "{\"urls\":[\"" + iconUrl + "\"]}";
+    std::string path = std::string("/api/v9/applications/") + kSwitchDiscordAppId + "/external-assets";
+    std::string resp;
+
+    std::string resolved = kSwitchLogoAssetId;
+    if (!activeToken_.empty() &&
+        WsClient::httpsPostJson("discord.com", 443, path, activeToken_, reqBody, resp, 5000)) {
+        std::string extPath;
+        if (extractJsonString(resp, "external_asset_path", extPath) && !extPath.empty()) {
+            if (extPath.rfind("mp:", 0) == 0) {
+                resolved = extPath;
+            } else {
+                resolved = "mp:" + extPath;
+            }
+        }
+    }
+
+    cachedAssetProgramId_ = game.programId;
+    cachedLargeImage_ = resolved;
+    return resolved;
+}
+
+std::string DiscordGateway::buildPresenceObject(const ActiveGameInfo& game, bool showHomeMenu, std::time_t gameStartTime)
+{
+    if (game.isHomeMenu && !showHomeMenu) {
+        return "{\"since\":null,\"activities\":[],\"status\":\"online\",\"afk\":false}";
+    }
+
+    std::string actName   = game.isHomeMenu ? "Nintendo Switch" : game.gameName;
+    std::string details   = game.isHomeMenu ? "Home Menu" : game.gameName;
+    std::string state     = game.isHomeMenu ? "Menu Principal" : ("Nintendo Switch • " + game.publisher);
+    std::string largeText = game.isHomeMenu ? "Nintendo Switch — Home Menu" : game.gameName;
+    std::string largeImg  = resolveLargeImageAsset(game);
 
     if (actName.empty()) actName = "Nintendo Switch";
     if (actName.size() > 120) actName.resize(120);
+    if (details.size() > 120) details.resize(120);
     if (state.size() > 120) state.resize(120);
+    if (largeText.size() > 120) largeText.resize(120);
 
     bool validStart = (gameStartTime >= 1577836800 && gameStartTime <= 4102444800);
 
     std::string out;
-    out.reserve(512);
-    out += "{\"since\":0,\"activities\":[{\"name\":\"";
+    out.reserve(768);
+    out += "{\"since\":null,\"activities\":[{\"application_id\":\"";
+    out += kSwitchDiscordAppId;
+    out += "\",\"name\":\"";
     out += jsonEscape(actName);
     out += "\",\"type\":0,\"details\":\"";
     out += jsonEscape(details);
     out += "\",\"state\":\"";
     out += jsonEscape(state);
+    out += "\",\"assets\":{\"large_image\":\"";
+    out += jsonEscape(largeImg);
+    out += "\",\"large_text\":\"";
+    out += jsonEscape(largeText);
     out += "\"";
+    if (!game.isHomeMenu && largeImg != kSwitchLogoAssetId) {
+        out += ",\"small_image\":\"";
+        out += kSwitchLogoAssetId;
+        out += "\",\"small_text\":\"Nintendo Switch\"";
+    }
+    out += "}";
     if (validStart) {
         long long startMs = static_cast<long long>(gameStartTime) * 1000LL;
         out += ",\"timestamps\":{\"start\":";
@@ -103,7 +182,7 @@ std::string DiscordGateway::buildPresenceObject(const ActiveGameInfo& game, bool
 }
 
 std::string DiscordGateway::buildIdentifyPayload(
-    const std::string& token, const ActiveGameInfo& game, bool showHomeMenu, std::time_t gameStartTime) const
+    const std::string& token, const ActiveGameInfo& game, bool showHomeMenu, std::time_t gameStartTime)
 {
     std::string presence = buildPresenceObject(game, showHomeMenu, gameStartTime);
     std::string out;
@@ -144,6 +223,7 @@ bool DiscordGateway::connectAndIdentify(
 {
     disconnect();
     outAuthFailed = false;
+    activeToken_ = token;
 
     if (token.empty()) {
         errOut = "Token vazio";
@@ -183,7 +263,7 @@ bool DiscordGateway::connectAndIdentify(
         heartbeatIntervalMs_ = 41250;
     }
 
-    // 2. Envia OP 2 (IDENTIFY) ja com a presence inicial do jogo
+    // 2. Envia OP 2 (IDENTIFY) ja com a presence inicial (com logo + capa do jogo!)
     std::string identify = buildIdentifyPayload(token, initialGame, showHomeMenu, gameStartTime);
     if (!ws_.sendText(identify)) {
         errOut = "Falha ao enviar IDENTIFY";
@@ -194,7 +274,6 @@ bool DiscordGateway::connectAndIdentify(
     identified_ = true;
     ready_ = false;
     ackPending_ = false;
-    // Primeiro heartbeat em ~5s para manter sessao viva rapidamente
     nextHeartbeatMs_ = monoMs() + (heartbeatIntervalMs_ / 4);
     return true;
 }
@@ -245,7 +324,6 @@ GatewayTickResult DiscordGateway::pollAndMaintain(int timeoutMs, std::string& er
         return GatewayTickResult::Disconnected;
     }
 
-    // Atualiza ultimo sequence number ("s") se presente no inicio ou fim do frame
     int64_t seq = 0;
     if (extractJsonInt(head, "s", seq) || (!tail.empty() && extractJsonInt(tail, "s", seq))) {
         if (seq > 0) {
@@ -260,25 +338,25 @@ GatewayTickResult DiscordGateway::pollAndMaintain(int timeoutMs, std::string& er
     }
 
     switch (op) {
-        case 11:  // HEARTBEAT_ACK
+        case 11:
             ackPending_ = false;
             break;
-        case 1:   // HEARTBEAT solicitado pelo servidor
+        case 1:
             if (!sendHeartbeat()) {
                 errOut = "Erro heartbeat sob demanda";
                 disconnect();
                 return GatewayTickResult::Disconnected;
             }
             break;
-        case 7:   // RECONNECT
+        case 7:
             errOut = "Discord pediu reconexao";
             disconnect();
             return GatewayTickResult::Disconnected;
-        case 9:   // INVALID_SESSION
+        case 9:
             errOut = "Sessao expirada (OP 9)";
             disconnect();
             return GatewayTickResult::Disconnected;
-        case 0:   // DISPATCH
+        case 0:
             if (!ready_ && containsDispatchType(head, tail, "READY")) {
                 ready_ = true;
             }
@@ -300,7 +378,7 @@ bool DiscordGateway::updatePresence(const ActiveGameInfo& game, bool showHomeMen
 bool DiscordGateway::clearPresence()
 {
     if (!ws_.isOpen() || !identified_) return false;
-    return ws_.sendText("{\"op\":3,\"d\":{\"since\":0,\"activities\":[],\"status\":\"online\",\"afk\":false}}");
+    return ws_.sendText("{\"op\":3,\"d\":{\"since\":null,\"activities\":[],\"status\":\"online\",\"afk\":false}}");
 }
 
 }  // namespace sp

@@ -682,4 +682,160 @@ WsPollStatus WsClient::pollMessage(int timeoutMs, std::string& outHead, std::str
     }
 }
 
+bool WsClient::httpsPostJson(const std::string& host,
+                             int port,
+                             const std::string& path,
+                             const std::string& authHeader,
+                             const std::string& jsonBody,
+                             std::string& respBodyOut,
+                             int timeoutMs)
+{
+    respBodyOut.clear();
+
+    struct sockaddr_in targetAddr{};
+    targetAddr.sin_family = AF_INET;
+    targetAddr.sin_port = htons(static_cast<uint16_t>(port));
+    bool resolved = resolveIpv4ViaUdpDns(host, "1.1.1.1", targetAddr.sin_addr) ||
+                    resolveIpv4ViaUdpDns(host, "8.8.8.8", targetAddr.sin_addr);
+    if (!resolved) {
+        bool smOk = R_SUCCEEDED(smInitialize());
+        struct addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        char portStr[16];
+        std::snprintf(portStr, sizeof(portStr), "%d", port);
+        struct addrinfo* res = nullptr;
+        if (getaddrinfo(host.c_str(), portStr, &hints, &res) == 0 && res && res->ai_addr) {
+            std::memcpy(&targetAddr, res->ai_addr, sizeof(struct sockaddr_in));
+            resolved = true;
+        }
+        if (res) freeaddrinfo(res);
+        if (smOk) smExit();
+    }
+    if (!resolved) return false;
+
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    int crc = ::connect(fd, reinterpret_cast<struct sockaddr*>(&targetAddr), sizeof(targetAddr));
+    if (crc < 0 && errno != EINPROGRESS) { ::close(fd); return false; }
+    if (crc < 0) {
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        int soErr = 0;
+        socklen_t soLen = sizeof(soErr);
+        if (poll(&pfd, 1, timeoutMs) <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) != 0 || soErr != 0) {
+            ::close(fd);
+            return false;
+        }
+    }
+
+    SslContext ctx{};
+    SslConnection conn{};
+    bool ctxOpen = false;
+    bool connOpen = false;
+    auto cleanup = [&]() {
+        if (connOpen) sslConnectionClose(&conn);
+        if (ctxOpen) sslContextClose(&ctx);
+        ::close(fd);
+    };
+
+    if (R_FAILED(sslCreateContext(&ctx, SslVersion_Auto))) { cleanup(); return false; }
+    ctxOpen = true;
+    if (R_FAILED(sslContextCreateConnection(&ctx, &conn))) { cleanup(); return false; }
+    connOpen = true;
+
+    sslConnectionSetOption(&conn, SslOptionType_DoNotCloseSocket, true);
+    int outFd = socketSslConnectionSetSocketDescriptor(&conn, fd);
+    if (outFd < 0 && errno != ENOENT) { cleanup(); return false; }
+    if (R_FAILED(sslConnectionSetHostName(&conn, host.c_str(), static_cast<u32>(host.size())))) { cleanup(); return false; }
+    sslConnectionSetOption(&conn, SslOptionType_SkipDefaultVerify, true);
+    sslConnectionSetVerifyOption(&conn, 0);
+    sslConnectionSetSessionCacheMode(&conn, SslSessionCacheMode_None);
+    sslConnectionSetIoMode(&conn, SslIoMode_NonBlocking);
+
+    uint64_t deadline = nowMs() + static_cast<uint64_t>(timeoutMs);
+    while (true) {
+        Result rc = sslConnectionDoHandshake(&conn, nullptr, nullptr, nullptr, 0);
+        if (R_SUCCEEDED(rc)) break;
+        if (R_VALUE(rc) == kSslWouldBlock) {
+            if (nowMs() >= deadline) { cleanup(); return false; }
+            struct pollfd pfd{ fd, POLLIN | POLLOUT, 0 };
+            poll(&pfd, 1, 100);
+            svcSleepThread(5'000'000ULL);
+            continue;
+        }
+        cleanup();
+        return false;
+    }
+
+    char lenBuf[32];
+    std::snprintf(lenBuf, sizeof(lenBuf), "%u", static_cast<unsigned int>(jsonBody.size()));
+    std::string req;
+    req.reserve(jsonBody.size() + 384);
+    req += "POST " + path + " HTTP/1.1\r\n";
+    req += "Host: " + host + "\r\n";
+    req += "Authorization: " + authHeader + "\r\n";
+    req += "Content-Type: application/json\r\n";
+    req += "Content-Length: " + std::string(lenBuf) + "\r\n";
+    req += "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n";
+    req += "Connection: close\r\n\r\n";
+    req += jsonBody;
+
+    size_t sent = 0;
+    while (sent < req.size()) {
+        u32 w = 0;
+        Result rc = sslConnectionWrite(&conn, req.data() + sent, static_cast<u32>(req.size() - sent), &w);
+        if (R_SUCCEEDED(rc)) {
+            if (w == 0) { cleanup(); return false; }
+            sent += w;
+        } else if (R_VALUE(rc) == kSslWouldBlock) {
+            if (nowMs() >= deadline) { cleanup(); return false; }
+            struct pollfd pfd{ fd, POLLOUT, 0 };
+            poll(&pfd, 1, 150);
+        } else {
+            cleanup();
+            return false;
+        }
+    }
+
+    std::string raw;
+    raw.reserve(2048);
+    uint8_t tmp[512];
+    while (nowMs() < deadline && raw.size() < 4096) {
+        u32 r = 0;
+        Result rc = sslConnectionRead(&conn, tmp, sizeof(tmp), &r);
+        if (R_SUCCEEDED(rc)) {
+            if (r == 0) break;
+            raw.append(reinterpret_cast<const char*>(tmp), r);
+        } else if (R_VALUE(rc) == kSslWouldBlock) {
+            struct pollfd pfd{ fd, POLLIN, 0 };
+            int pr = poll(&pfd, 1, 200);
+            if (pr < 0) break;
+            if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR))) {
+                u32 r2 = 0;
+                if (R_SUCCEEDED(sslConnectionRead(&conn, tmp, sizeof(tmp), &r2)) && r2 > 0) {
+                    raw.append(reinterpret_cast<const char*>(tmp), r2);
+                }
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    cleanup();
+
+    size_t sep = raw.find("\r\n\r\n");
+    if (sep == std::string::npos) return false;
+    if (raw.find(" 200 ") == std::string::npos && raw.find(" 201 ") == std::string::npos) {
+        return false;
+    }
+    respBodyOut = raw.substr(sep + 4);
+    return !respBodyOut.empty();
+}
+
 }  // namespace sp

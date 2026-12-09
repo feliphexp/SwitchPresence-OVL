@@ -16,6 +16,7 @@ enum class GatewayTickResult {
 };
 
 // Cliente leve do Discord Gateway v9 (OP 10 HELLO, OP 2 IDENTIFY, OP 1 HEARTBEAT, OP 3 PRESENCE_UPDATE)
+// Suporta Rich Presence completo com Application ID do Nintendo Switch, logo Switch e capa real do jogo!
 class DiscordGateway {
 public:
     DiscordGateway() = default;
@@ -40,11 +41,16 @@ public:
     bool isReady() const { return ws_.isOpen() && ready_; }
 
 private:
-    std::string buildPresenceObject(const ActiveGameInfo& game, bool showHomeMenu, std::time_t gameStartTime) const;
-    std::string buildIdentifyPayload(const std::string& token, const ActiveGameInfo& game, bool showHomeMenu, std::time_t gameStartTime) const;
+    std::string resolveLargeImageAsset(const ActiveGameInfo& game);
+    std::string buildPresenceObject(const ActiveGameInfo& game, bool showHomeMenu, std::time_t gameStartTime);
+    std::string buildIdentifyPayload(const std::string& token, const ActiveGameInfo& game, bool showHomeMenu, std::time_t gameStartTime);
     bool sendHeartbeat();
 
     WsClient ws_;
+    std::string activeToken_;
+    uint64_t cachedAssetProgramId_ = 0;
+    std::string cachedLargeImage_;
+
     bool identified_ = false;
     bool ready_ = false;
     bool ackPending_ = false;

@@ -44,12 +44,14 @@ ActiveGameInfo detectActiveGameAndBattery()
         psmExit();
     }
 
-    // 2. Processo (pmdmnt ja iniciado pelo libtesla) e Title ID via pminfo
+    // 2. Processo (pmdmnt ja iniciado) e Title ID via pmdmntGetProgramId (sem gastar sessao extra pminfo!)
     u64 pid = 0;
     u64 programId = 0;
     bool gotApp = false;
     if (R_SUCCEEDED(pmdmntGetApplicationProcessId(&pid)) && pid != 0) {
-        if (smOk && R_SUCCEEDED(pminfoInitialize())) {
+        if (R_SUCCEEDED(pmdmntGetProgramId(&programId, pid)) && programId != 0) {
+            gotApp = true;
+        } else if (smOk && R_SUCCEEDED(pminfoInitialize())) {
             if (R_SUCCEEDED(pminfoGetProgramId(&programId, pid)) && programId != 0) {
                 gotApp = true;
             }

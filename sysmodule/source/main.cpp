@@ -14,7 +14,7 @@
 #include "discord_gateway.hpp"
 #include "game_detector.hpp"
 
-#define INNER_HEAP_SIZE 0x40000  // 256 KB fixo (4x menor que v2.0.0 - seguro no HOS 22.5.0!)
+#define INNER_HEAP_SIZE 0x80000  // 512 KB fixo (comporta NsApplicationControlData 128 KB + TLS + external-assets!)
 
 extern "C" {
 
@@ -173,7 +173,7 @@ struct SysServices {
             }
         }
         if (socketOk && !sslOk) {
-            if (R_SUCCEEDED(sslInitialize(1))) {
+            if (R_SUCCEEDED(sslInitialize(3))) {
                 sslOk = true;
             }
         }
@@ -233,8 +233,6 @@ int main(int argc, char* argv[])
             lastReloadCheckMs = now;
             if (consumeReloadFlag()) {
                 std::string prevToken = activeToken;
-                bool prevEnabled = cfg.sysmoduleEnabled;
-                bool prevShowHome = cfg.showHomeMenu;
                 reloadAll();
                 authFailedLock = false;
                 backoffMs = 5000;
@@ -249,10 +247,12 @@ int main(int argc, char* argv[])
                 } else if (activeToken != prevToken) {
                     gateway.disconnect();
                     lastReadyReported = false;
-                } else if (gateway.isConnected() && (prevShowHome != cfg.showHomeMenu || !prevEnabled)) {
+                } else if (gateway.isConnected()) {
                     lastShowHome = cfg.showHomeMenu;
                     gateway.updatePresence(currentGame, cfg.showHomeMenu, gameStartTime);
-                    writeStatus(true, gateway.isReady() ? "Ativo no Perfil!" : "Conectando...", accountLabel, currentGame);
+                    writeStatus(true,
+                                (currentGame.isHomeMenu && !cfg.showHomeMenu) ? "Oculto (Home Menu)" : "Ativo no Perfil!",
+                                accountLabel, currentGame);
                 }
             }
         }
@@ -360,12 +360,19 @@ int main(int argc, char* argv[])
 
         if (gateway.isReady() && !lastReadyReported) {
             lastReadyReported = true;
+            sp::ActiveGameInfo freshGame = sp::detectActiveGameAndBattery();
+            if (freshGame.programId != currentGame.programId) {
+                gameStartTime = std::time(nullptr);
+            }
+            currentGame = freshGame;
             gateway.updatePresence(currentGame, cfg.showHomeMenu, gameStartTime);
-            writeStatus(true, "Ativo no Perfil!", accountLabel, currentGame);
+            writeStatus(true,
+                        (currentGame.isHomeMenu && !cfg.showHomeMenu) ? "Oculto (Home Menu)" : "Ativo no Perfil!",
+                        accountLabel, currentGame);
         }
 
         now = monoMs();
-        if (now - lastGamePollMs >= 3000) {
+        if (now - lastGamePollMs >= 2000) {
             lastGamePollMs = now;
             sp::ActiveGameInfo nextGame = sp::detectActiveGameAndBattery();
             if (nextGame.programId != currentGame.programId ||

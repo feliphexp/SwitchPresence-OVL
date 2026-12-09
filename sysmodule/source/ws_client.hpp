@@ -36,6 +36,15 @@ public:
 
     WsPollStatus pollMessage(int timeoutMs, std::string& outHead, std::string& outTail, bool& outTruncated, uint16_t& outCloseCode);
 
+    // Helper HTTPS POST JSON leve usando o mesmo stack socket + ssl:s nativo (usado p/ external-assets do Discord)
+    static bool httpsPostJson(const std::string& host,
+                              int port,
+                              const std::string& path,
+                              const std::string& authHeader,
+                              const std::string& jsonBody,
+                              std::string& respBodyOut,
+                              int timeoutMs = 6000);
+
 private:
     bool sendRawAll(const uint8_t* data, size_t len, int timeoutMs);
     int recvRawSome(uint8_t* dst, size_t maxLen, int timeoutMs);
