@@ -322,9 +322,11 @@ bool WsClient::connect(const std::string& host, int port, const std::string& pat
                 close();
                 return false;
             }
-            u32 outEv = 0;
-            sslConnectionPoll(&sslConn_, SslPollEvent_Read | SslPollEvent_Write, &outEv, 150);
-            svcSleepThread(10'000'000ULL);
+            struct pollfd pfd{};
+            pfd.fd = sockfd_;
+            pfd.events = POLLIN | POLLOUT;
+            poll(&pfd, 1, 100);
+            svcSleepThread(5'000'000ULL);
             continue;
         }
         char buf[64];
@@ -396,7 +398,7 @@ bool WsClient::connect(const std::string& host, int port, const std::string& pat
 
 bool WsClient::sendRawAll(const uint8_t* data, size_t len, int timeoutMs)
 {
-    if (!sslConnOpen_) return false;
+    if (!sslConnOpen_ || sockfd_ < 0) return false;
     size_t sentTotal = 0;
     uint64_t deadline = nowMs() + static_cast<uint64_t>(timeoutMs);
 
@@ -411,9 +413,12 @@ bool WsClient::sendRawAll(const uint8_t* data, size_t len, int timeoutMs)
         if (R_VALUE(rc) == kSslWouldBlock) {
             uint64_t cur = nowMs();
             if (cur >= deadline) return false;
-            u32 outEv = 0;
-            u32 waitMs = static_cast<u32>(std::min<uint64_t>(deadline - cur, 250));
-            sslConnectionPoll(&sslConn_, SslPollEvent_Write, &outEv, waitMs);
+            struct pollfd pfd{};
+            pfd.fd = sockfd_;
+            pfd.events = POLLOUT;
+            int waitMs = static_cast<int>(std::min<uint64_t>(deadline - cur, 250));
+            int pr = poll(&pfd, 1, waitMs);
+            if (pr < 0) return false;
             continue;
         }
         return false;
@@ -423,7 +428,7 @@ bool WsClient::sendRawAll(const uint8_t* data, size_t len, int timeoutMs)
 
 int WsClient::recvRawSome(uint8_t* dst, size_t maxLen, int timeoutMs)
 {
-    if (!sslConnOpen_) return -1;
+    if (!sslConnOpen_ || sockfd_ < 0) return -1;
 
     if (rxPos_ < rxBuf_.size()) {
         size_t avail = rxBuf_.size() - rxPos_;
@@ -437,6 +442,7 @@ int WsClient::recvRawSome(uint8_t* dst, size_t maxLen, int timeoutMs)
         return static_cast<int>(take);
     }
 
+    // 1. Tenta ler direto (caso ja haja bytes descriptografados no buffer interno do ssl:s)
     u32 nread = 0;
     Result rc = sslConnectionRead(&sslConn_, dst, static_cast<u32>(maxLen), &nread);
     if (R_SUCCEEDED(rc)) {
@@ -448,20 +454,23 @@ int WsClient::recvRawSome(uint8_t* dst, size_t maxLen, int timeoutMs)
 
     if (timeoutMs <= 0) return 0;
 
-    u32 outEv = 0;
-    rc = sslConnectionPoll(&sslConn_, SslPollEvent_Read, &outEv, static_cast<u32>(timeoutMs));
-    if (R_FAILED(rc)) return -1;
-    if ((outEv & SslPollEvent_Read) == 0) {
-        if (outEv & SslPollEvent_Except) return -1;
-        return 0;
-    }
+    // 2. Usa poll() POSIX no sockfd (nunca trata timeout normal como desconexao!)
+    struct pollfd pfd{};
+    pfd.fd = sockfd_;
+    pfd.events = POLLIN;
+    int pr = poll(&pfd, 1, timeoutMs);
+    if (pr < 0) return -1;
+    if (pr == 0) return 0;
 
     nread = 0;
     rc = sslConnectionRead(&sslConn_, dst, static_cast<u32>(maxLen), &nread);
     if (R_SUCCEEDED(rc)) {
         return (nread == 0) ? -1 : static_cast<int>(nread);
     }
-    if (R_VALUE(rc) == kSslWouldBlock) return 0;
+    if (R_VALUE(rc) == kSslWouldBlock) {
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+        return 0;
+    }
     return -1;
 }
 
