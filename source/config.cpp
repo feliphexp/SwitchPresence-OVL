@@ -48,11 +48,11 @@ const char* AppConfig::accountSourceToString(AccountSource src)
 const char* AppConfig::accountSourceLabel(AccountSource src)
 {
     switch (src) {
-        case AccountSource::AutoCardsNX:  return "Auto CardsNX";
-        case AccountSource::CardsNXOnly:  return "Apenas CardsNX";
-        case AccountSource::ManualConfig: return "Manual INI";
+        case AccountSource::AutoCardsNX:  return "Auto";
+        case AccountSource::CardsNXOnly:  return "CardsNX";
+        case AccountSource::ManualConfig: return "Manual";
     }
-    return "Auto CardsNX";
+    return "Auto";
 }
 
 AccountSource AppConfig::accountSourceFromString(const std::string& s)
@@ -75,10 +75,10 @@ const char* AppConfig::payloadModeToString(PayloadMode m)
 const char* AppConfig::payloadModeLabel(PayloadMode m)
 {
     switch (m) {
-        case PayloadMode::DiscordWebhook: return "Discord Webhook";
-        case PayloadMode::CustomJson:     return "JSON Raw API";
+        case PayloadMode::DiscordWebhook: return "Webhook";
+        case PayloadMode::CustomJson:     return "JSON API";
     }
-    return "Discord Webhook";
+    return "Webhook";
 }
 
 PayloadMode AppConfig::payloadModeFromString(const std::string& s)

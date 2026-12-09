@@ -39,7 +39,7 @@ public:
 
     tsl::elm::Element* createUI() override
     {
-        auto* frame = new tsl::elm::OverlayFrame("SwitchPresence-OVL", "v1.0.2  •  CardsNX + Webhook");
+        auto* frame = new tsl::elm::OverlayFrame("SwitchPresence-OVL", "v1.0.3  •  CardsNX + Webhook");
         auto* list = new tsl::elm::List();
 
         // 1. Painel de cabecalho (usa cache pre-formatado: zero alocacoes e zero locks no draw a 60 FPS)
@@ -75,7 +75,7 @@ public:
         });
         list->addItem(btnSendNow_);
 
-        btnSendOffline_ = new tsl::elm::ListItem("Enviar Status: Offline / Encerrado");
+        btnSendOffline_ = new tsl::elm::ListItem("Enviar Status Offline", "Offline");
         btnSendOffline_->setClickListener([this](u64 keys) {
             if (keys & HidNpadButton_A) {
                 g_game = sp::detectActiveGameAndBattery();
@@ -87,7 +87,7 @@ public:
         });
         list->addItem(btnSendOffline_);
 
-        btnReloadCardsNx_ = new tsl::elm::ListItem("Recarregar Conta CardsNX", "SD Scan");
+        btnReloadCardsNx_ = new tsl::elm::ListItem("Recarregar CardsNX", "SD Scan");
         btnReloadCardsNx_->setClickListener([this](u64 keys) {
             if (keys & HidNpadButton_A) {
                 sp::loadConfig(g_config);
@@ -117,7 +117,7 @@ public:
         });
         list->addItem(itemAccountSource_);
 
-        auto* toggleAutoSend = new tsl::elm::ToggleListItem("Envio Automatico ao Abrir", g_config.autoSendOnOpen);
+        auto* toggleAutoSend = new tsl::elm::ToggleListItem("Auto-enviar ao Abrir", g_config.autoSendOnOpen);
         toggleAutoSend->setStateChangedListener([](bool enabled) {
             g_config.autoSendOnOpen = enabled;
             sp::saveConfig(g_config);

@@ -50,16 +50,21 @@ bool isDiscordWebhookUrl(const std::string& url)
            url.find("discordapp.com/api/webhooks/") != std::string::npos;
 }
 
-// Inicializa rede enxuta + csrng (necessario para HTTPS/mbedTLS com SM fechado) sob demanda
+// Inicializa rede enxuta + csrng + curl/SSL (com SM ativo para bsd:u e ssl:s) sob demanda
 struct ScopedNetworkSession {
+    bool smOk     = false;
     bool socketOk = false;
     bool csrngOk  = false;
     bool curlOk   = false;
+    Result smRc     = 0;
     Result socketRc = 0;
+    CURLcode curlRc = CURLE_OK;
 
     ScopedNetworkSession()
     {
-        if (R_FAILED(smInitialize())) {
+        smRc = smInitialize();
+        smOk = R_SUCCEEDED(smRc);
+        if (!smOk) {
             return;
         }
 
@@ -80,11 +85,10 @@ struct ScopedNetworkSession {
         socketOk = R_SUCCEEDED(socketRc);
         if (socketOk) {
             csrngOk = R_SUCCEEDED(csrngInitialize());
-        }
-        smExit();
-
-        if (socketOk) {
-            curlOk = (curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
+            // IMPORTANTE: curl_global_init chama sslInitialize() (Curl_ssl_libnx),
+            // portanto PRECISA rodar com SM ativo!
+            curlRc = curl_global_init(CURL_GLOBAL_DEFAULT);
+            curlOk = (curlRc == CURLE_OK);
         }
     }
 
@@ -99,9 +103,25 @@ struct ScopedNetworkSession {
         if (socketOk) {
             socketExit();
         }
+        if (smOk) {
+            smExit();
+        }
     }
 
-    bool ready() const { return socketOk && curlOk; }
+    bool ready() const { return smOk && socketOk && curlOk; }
+
+    std::string errorSummary() const
+    {
+        char msg[96];
+        if (!smOk) {
+            std::snprintf(msg, sizeof(msg), "Erro SM (0x%X)", static_cast<unsigned int>(smRc));
+        } else if (!socketOk) {
+            std::snprintf(msg, sizeof(msg), "Erro socket/heap (0x%X)", static_cast<unsigned int>(socketRc));
+        } else {
+            std::snprintf(msg, sizeof(msg), "Erro curl/SSL (%d)", static_cast<int>(curlRc));
+        }
+        return std::string(msg);
+    }
 };
 
 }  // namespace
@@ -343,12 +363,10 @@ SendResult PresenceWorker::performHttpPost(
         return res;
     }
 
-    // 2. Inicializa sockets enxutos + csrng + curl apenas durante este envio
+    // 2. Inicializa sockets enxutos + csrng + curl/SSL apenas durante este envio
     ScopedNetworkSession net;
     if (!net.ready()) {
-        char msg[96];
-        std::snprintf(msg, sizeof(msg), "Erro socket/heap (0x%X)", static_cast<unsigned int>(net.socketRc));
-        res.message = msg;
+        res.message = net.errorSummary();
         return res;
     }
 
