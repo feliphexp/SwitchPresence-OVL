@@ -41,6 +41,29 @@ bool isBootFlagEnabled()
     return fileExists(sp::kSysmoduleBootFlag);
 }
 
+Result launchSysmoduleNow(u64& outPid)
+{
+    outPid = 0;
+    Result rc = pmshellInitialize();
+    if (R_FAILED(rc)) return rc;
+
+    NcmProgramLocation loc{};
+    loc.program_id = sp::kSysmoduleTitleId;
+    loc.storageID = NcmStorageId_None;
+    rc = pmshellLaunchProgram(0, &loc, &outPid);
+    pmshellExit();
+    return rc;
+}
+
+Result stopSysmoduleNow()
+{
+    Result rc = pmshellInitialize();
+    if (R_FAILED(rc)) return rc;
+    rc = pmshellTerminateProgram(sp::kSysmoduleTitleId);
+    pmshellExit();
+    return rc;
+}
+
 void setBootFlag(bool enable)
 {
     if (enable) {
@@ -72,7 +95,7 @@ public:
 
     tsl::elm::Element* createUI() override
     {
-        auto* frame = new tsl::elm::OverlayFrame("SwitchPresence-OVL", "v2.0.0  •  Perfil Discord + CardsNX");
+        auto* frame = new tsl::elm::OverlayFrame("SwitchPresence-OVL", "v2.1.0  •  Perfil Discord + CardsNX");
         auto* list = new tsl::elm::List();
 
         // 1. Painel de status ao vivo (zero alocacoes no draw a 60 FPS)
@@ -94,6 +117,36 @@ public:
 
         // 2. Controle do Perfil Discord (Sysmodule automatico em 2o plano)
         list->addItem(new tsl::elm::CategoryHeader("Perfil Discord (Automatico)"));
+
+        btnToggleSysRun_ = new tsl::elm::ListItem("Sysmodule Agora", isSysmoduleRunning() ? "Parar" : "Iniciar");
+        btnToggleSysRun_->setClickListener([this](u64 keys) {
+            if (keys & HidNpadButton_A) {
+                if (isSysmoduleRunning()) {
+                    Result rc = stopSysmoduleNow();
+                    if (R_SUCCEEDED(rc)) {
+                        uiDetailLine_ = "Sysmodule parado";
+                    } else {
+                        char buf[64];
+                        std::snprintf(buf, sizeof(buf), "Erro parar: 0x%X", static_cast<unsigned int>(rc));
+                        uiDetailLine_ = buf;
+                    }
+                } else {
+                    u64 pid = 0;
+                    Result rc = launchSysmoduleNow(pid);
+                    if (R_SUCCEEDED(rc)) {
+                        uiDetailLine_ = "Sysmodule iniciado! Conectando...";
+                    } else {
+                        char buf[64];
+                        std::snprintf(buf, sizeof(buf), "Erro iniciar: 0x%X", static_cast<unsigned int>(rc));
+                        uiDetailLine_ = buf;
+                    }
+                }
+                refreshSysmoduleStatusOnly();
+                return true;
+            }
+            return false;
+        });
+        list->addItem(btnToggleSysRun_);
 
         auto* toggleSysEnabled = new tsl::elm::ToggleListItem("Presence no Perfil", g_config.sysmoduleEnabled);
         toggleSysEnabled->setStateChangedListener([this](bool enabled) {
@@ -120,7 +173,7 @@ public:
         });
         list->addItem(toggleBoot);
 
-        btnReloadCardsNx_ = new tsl::elm::ListItem("Recarregar CardsNX", "Atualizar");
+        btnReloadCardsNx_ = new tsl::elm::ListItem("Recarregar CardsNX", "Scan");
         btnReloadCardsNx_->setClickListener([this](u64 keys) {
             if (keys & HidNpadButton_A) {
                 sp::loadConfig(g_config);
@@ -243,21 +296,19 @@ private:
         bool running = isSysmoduleRunning();
         bool installed = fileExists(sp::kSysmoduleNspPath);
 
+        if (btnToggleSysRun_) {
+            btnToggleSysRun_->setValue(running ? "Parar" : "Iniciar");
+        }
+
         if (!installed) {
             uiSysConnected_ = false;
             uiSysLine_ = "Sysmodule: Nao instalado";
-            if (!g_worker.isBusy() && g_worker.getStatusText() == "Pronto") {
-                uiDetailLine_ = "Reinstale pelo FNS Updater";
-            }
             return;
         }
 
         if (!running) {
             uiSysConnected_ = false;
-            uiSysLine_ = "Sysmodule: Reinicie o Switch!";
-            if (!g_worker.isBusy() && g_worker.getStatusText() == "Pronto") {
-                uiDetailLine_ = "Apos reiniciar, ativa sozinho";
-            }
+            uiSysLine_ = "Sysmodule: Parado (clique Iniciar)";
             return;
         }
 
@@ -324,6 +375,7 @@ private:
     std::string uiSysLine_;
     std::string uiDetailLine_ = "Pronto";
 
+    tsl::elm::ListItem* btnToggleSysRun_ = nullptr;
     tsl::elm::ListItem* btnSendNow_ = nullptr;
     tsl::elm::ListItem* btnSendOffline_ = nullptr;
     tsl::elm::ListItem* btnReloadCardsNx_ = nullptr;

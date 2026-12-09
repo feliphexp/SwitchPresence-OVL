@@ -12,7 +12,6 @@ include $(DEVKITPRO)/libnx/switch_rules
 TARGET		:=	SwitchPresence-Sys
 BUILD		:=	build
 SOURCES		:=	source
-SHARED_SRCS	:=	../source/config.cpp ../source/cardsnx_scanner.cpp ../source/game_detector.cpp
 INCLUDES	:=	source ../include
 CONFIG_JSON	:=	config.json
 
@@ -26,8 +25,9 @@ CXXFLAGS	:=	$(CFLAGS) -std=gnu++17 -fno-rtti -fno-exceptions
 ASFLAGS		:=	$(ARCH)
 LDFLAGS		:=	-specs=$(DEVKITPRO)/libnx/switch.specs $(ARCH) -Wl,--gc-sections -Wl,-Map,$(notdir $*.map)
 
-LIBS		:=	-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lnx
-LIBDIRS		:=	$(PORTLIBS) $(LIBNX)
+# Ultra-enxuto: usa socket + ssl nativos do libnx (sem libcurl/mbedtls/zlib) -> ~380 KB total no HOS 20-22!
+LIBS		:=	-lnx
+LIBDIRS		:=	$(LIBNX)
 
 ifneq ($(BUILD),$(notdir $(CURDIR)))
 

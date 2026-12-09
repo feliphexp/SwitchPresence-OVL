@@ -19,7 +19,7 @@ INCLUDES	:=	include lib/libtesla/include
 
 APP_TITLE	:=	SwitchPresence-OVL
 APP_AUTHOR	:=	FNS Oficial
-APP_VERSION	:=	2.0.0
+APP_VERSION	:=	2.1.0
 NO_ICON		:=	1
 
 #---------------------------------------------------------------------------------

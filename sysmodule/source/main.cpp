@@ -1,10 +1,8 @@
-// SwitchPresence-Sys - Atmosphere Sysmodule (TID 0100F54013370000)
-// Roda em segundo plano no Nintendo Switch (1 MB heap), le automaticamente a conta do Discord
-// configurada no CardsNX (sdmc:/config/CardsNX/discord.json), detecta o jogo ativo via
-// pmdmnt + pminfo + ns e exibe "Jogando <Nome do Jogo>" direto no perfil do Discord!
+// SwitchPresence-Sys v2.1.0 - Atmosphere Sysmodule Ultra-Leve (TID 0100F54013370000)
+// Usa APENAS libnx nativo (socket + ssl:s) com 256 KB de heap (~380 KB total em RAM)
+// para rodar com folga no HOS 20/21/22+ (Atmosphere 1.10/1.11+) sem afetar jogos!
 
 #include <switch.h>
-#include <curl/curl.h>
 #include <sys/stat.h>
 
 #include <cstdio>
@@ -16,7 +14,7 @@
 #include "discord_gateway.hpp"
 #include "game_detector.hpp"
 
-#define INNER_HEAP_SIZE 0x100000  // 1 MB fixo - super leve para sysmodule no Atmosphere
+#define INNER_HEAP_SIZE 0x40000  // 256 KB fixo (4x menor que v2.0.0 - seguro no HOS 22.5.0!)
 
 extern "C" {
 
@@ -49,29 +47,16 @@ void __appInit(void)
         setsysExit();
     }
 
-    if (R_SUCCEEDED(timeInitialize())) {
-        __libnx_init_time();
-        timeExit();
-    }
-
     rc = fsInitialize();
     if (R_FAILED(rc))
         diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_FS));
 
     fsdevMountSdmc();
-    pmdmntInitialize();
-    nifmInitialize(NifmServiceType_User);
-    csrngInitialize();
-
-    // Mantem sm aberto ou encerra? Encerramos apos init e reabrimos sob demanda no socket/curl/ns.
     smExit();
 }
 
 void __appExit(void)
 {
-    csrngExit();
-    nifmExit();
-    pmdmntExit();
     fsdevUnmountAll();
     fsExit();
 }
@@ -90,8 +75,9 @@ void sleepMs(uint64_t ms)
     svcSleepThread(ms * 1000000ULL);
 }
 
-bool hasInternetConnection()
+bool hasInternetConnection(bool nifmReady)
 {
+    if (!nifmReady) return true;
     NifmInternetConnectionType type{};
     u32 wifiStrength = 0;
     NifmInternetConnectionStatus status{};
@@ -143,37 +129,60 @@ void writeStatus(bool connected, const std::string& state, const std::string& ac
     sp::saveSysmoduleStatus(st);
 }
 
-bool initLeanNetwork(bool& socketInitDone, bool& curlInitDone)
-{
-    if (socketInitDone && curlInitDone) return true;
-    if (R_FAILED(smInitialize())) return false;
+struct SysServices {
+    bool pmdmntOk = false;
+    bool nifmOk   = false;
+    bool csrngOk  = false;
+    bool timeOk   = false;
+    bool socketOk = false;
+    bool sslOk    = false;
 
-    if (!socketInitDone) {
-        SocketInitConfig sockCfg = *socketGetDefaultInitConfig();
-        sockCfg.tcp_tx_buf_size     = 0x800;
-        sockCfg.tcp_rx_buf_size     = 0x800;
-        sockCfg.tcp_tx_buf_max_size = 0x4000;
-        sockCfg.tcp_rx_buf_max_size = 0x4000;
-        sockCfg.udp_tx_buf_size     = 0x800;
-        sockCfg.udp_rx_buf_size     = 0x800;
-        sockCfg.sb_efficiency       = 1;
-        sockCfg.num_bsd_sessions    = 1;
-        sockCfg.bsd_service_type    = BsdServiceType_User;
+    void ensureInitialized()
+    {
+        if (pmdmntOk && nifmOk && csrngOk && timeOk && socketOk && sslOk) return;
+        if (R_FAILED(smInitialize())) return;
 
-        if (R_SUCCEEDED(socketInitialize(&sockCfg))) {
-            socketInitDone = true;
+        if (!timeOk && R_SUCCEEDED(timeInitialize())) {
+            __libnx_init_time();
+            timeExit();
+            timeOk = true;
         }
+        if (!pmdmntOk && R_SUCCEEDED(pmdmntInitialize())) {
+            pmdmntOk = true;
+        }
+        if (!nifmOk && R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
+            nifmOk = true;
+        }
+        if (!csrngOk && R_SUCCEEDED(csrngInitialize())) {
+            csrngOk = true;
+        }
+        if (!socketOk) {
+            SocketInitConfig sockCfg = *socketGetDefaultInitConfig();
+            sockCfg.tcp_tx_buf_size     = 0x800;
+            sockCfg.tcp_rx_buf_size     = 0x800;
+            sockCfg.tcp_tx_buf_max_size = 0x4000;
+            sockCfg.tcp_rx_buf_max_size = 0x4000;
+            sockCfg.udp_tx_buf_size     = 0x800;
+            sockCfg.udp_rx_buf_size     = 0x800;
+            sockCfg.sb_efficiency       = 1;
+            sockCfg.num_bsd_sessions    = 1;
+            sockCfg.bsd_service_type    = BsdServiceType_User;
+
+            if (R_SUCCEEDED(socketInitialize(&sockCfg))) {
+                socketOk = true;
+            }
+        }
+        if (socketOk && !sslOk) {
+            if (R_SUCCEEDED(sslInitialize(1))) {
+                sslOk = true;
+            }
+        }
+
+        smExit();
     }
 
-    if (socketInitDone && !curlInitDone) {
-        if (curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK) {
-            curlInitDone = true;
-        }
-    }
-
-    smExit();
-    return socketInitDone && curlInitDone;
-}
+    bool networkReady() const { return socketOk && sslOk; }
+};
 
 }  // namespace
 
@@ -182,11 +191,11 @@ int main(int argc, char* argv[])
     (void)argc;
     (void)argv;
 
-    // Aguarda 4 segundos no boot do Atmosphere para servicos de rede/qlaunch estabilizarem
-    sleepMs(4000);
+    // Aguarda 3 segundos caso tenha sido iniciado no boot do Atmosphere
+    sleepMs(3000);
 
-    bool socketInitDone = false;
-    bool curlInitDone = false;
+    SysServices svc;
+    svc.ensureInitialized();
 
     sp::AppConfig cfg;
     sp::CardsNxAccount acc;
@@ -198,6 +207,7 @@ int main(int argc, char* argv[])
     sp::DiscordGateway gateway;
 
     auto reloadAll = [&]() {
+        svc.ensureInitialized();
         sp::loadConfig(cfg);
         acc = sp::scanCardsNxDiscordAccount(cfg.splitScanPaths());
         activeToken = resolveActiveToken(cfg, acc, accountLabel);
@@ -219,7 +229,6 @@ int main(int argc, char* argv[])
     while (true) {
         uint64_t now = monoMs();
 
-        // 1. Verifica comando de reload vindo do SwitchPresence-OVL a cada 1s
         if (now - lastReloadCheckMs >= 1000) {
             lastReloadCheckMs = now;
             if (consumeReloadFlag()) {
@@ -243,12 +252,11 @@ int main(int argc, char* argv[])
                 } else if (gateway.isConnected() && (prevShowHome != cfg.showHomeMenu || !prevEnabled)) {
                     lastShowHome = cfg.showHomeMenu;
                     gateway.updatePresence(currentGame, cfg.showHomeMenu, gameStartTime);
-                    writeStatus(true, gateway.isReady() ? "Conectado (Perfil)" : "Conectando...", accountLabel, currentGame);
+                    writeStatus(true, gateway.isReady() ? "Ativo no Perfil!" : "Conectando...", accountLabel, currentGame);
                 }
             }
         }
 
-        // 2. Se pausado pelo usuario, aguarda leve (1s) sem usar rede
         if (!cfg.sysmoduleEnabled) {
             if (gateway.isConnected()) {
                 gateway.clearPresence();
@@ -259,7 +267,6 @@ int main(int argc, char* argv[])
             continue;
         }
 
-        // 3. Se nao achou token ainda, re-escaneia o SD a cada 30s (caso o usuario faca login no CardsNX depois)
         if (activeToken.empty()) {
             if (gateway.isConnected()) gateway.disconnect();
             if (now - lastTokenRescanMs >= 30000) {
@@ -271,8 +278,8 @@ int main(int argc, char* argv[])
             continue;
         }
 
-        // 4. Verifica Wi-Fi / internet
-        if (!hasInternetConnection()) {
+        svc.ensureInitialized();
+        if (!hasInternetConnection(svc.nifmOk)) {
             if (gateway.isConnected()) {
                 gateway.disconnect();
                 lastReadyReported = false;
@@ -282,20 +289,17 @@ int main(int argc, char* argv[])
             continue;
         }
 
-        // 5. Garante rede enxuta inicializada (socket + curl/ssl)
-        if (!initLeanNetwork(socketInitDone, curlInitDone)) {
+        if (!svc.networkReady()) {
             writeStatus(false, "Aguardando rede...", accountLabel, currentGame);
             sleepMs(3000);
             continue;
         }
 
-        // 6. Se token deu 4004, aguarda 60s (ou reload do overlay) para nao spammar o Discord
         if (authFailedLock && now < nextConnectAttemptMs) {
             sleepMs(1000);
             continue;
         }
 
-        // 7. Conecta ao Discord Gateway se ainda nao estiver conectado
         if (!gateway.isConnected()) {
             if (now < nextConnectAttemptMs) {
                 sleepMs(500);
@@ -329,7 +333,6 @@ int main(int argc, char* argv[])
             }
         }
 
-        // 8. Mantem WebSocket / heartbeats vivos (poll 200ms)
         std::string tickErr;
         sp::GatewayTickResult tickRes = gateway.pollAndMaintain(200, tickErr);
         if (tickRes == sp::GatewayTickResult::AuthFailed) {
@@ -348,12 +351,10 @@ int main(int argc, char* argv[])
 
         if (gateway.isReady() && !lastReadyReported) {
             lastReadyReported = true;
-            // Re-envia presence apos READY para garantir que o card "Jogando" apareca imediatamente
             gateway.updatePresence(currentGame, cfg.showHomeMenu, gameStartTime);
             writeStatus(true, "Ativo no Perfil!", accountLabel, currentGame);
         }
 
-        // 9. Detecta mudanca de jogo a cada 3 segundos
         now = monoMs();
         if (now - lastGamePollMs >= 3000) {
             lastGamePollMs = now;

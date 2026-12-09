@@ -1,8 +1,12 @@
 #include "ws_client.hpp"
 
-#include <curl/curl.h>
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
 #include <poll.h>
-#include <switch.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -16,6 +20,9 @@ namespace {
 constexpr size_t kMaxFullBuffer = 8192;
 constexpr size_t kHeadKeepBytes = 1024;
 constexpr size_t kTailKeepBytes = 512;
+
+// Codigos SSL nativos do Horizon OS (Module_Ssl = 123)
+constexpr Result kSslWouldBlock = MAKERESULT(123, 204);
 
 uint64_t nowMs()
 {
@@ -62,16 +69,25 @@ WsClient::~WsClient()
 
 void WsClient::close()
 {
-    if (curl_) {
-        if (open_ && !closeSent_) {
-            sendClose(1000);
-        }
-        curl_easy_cleanup(static_cast<CURL*>(curl_));
-        curl_ = nullptr;
+    if (open_ && !closeSent_) {
+        sendClose(1000);
     }
-    sockfd_ = -1;
     open_ = false;
     closeSent_ = false;
+
+    if (sslConnOpen_) {
+        sslConnectionClose(&sslConn_);
+        sslConnOpen_ = false;
+    }
+    if (sslCtxOpen_) {
+        sslContextClose(&sslCtx_);
+        sslCtxOpen_ = false;
+    }
+    if (sockfd_ >= 0) {
+        ::close(sockfd_);
+        sockfd_ = -1;
+    }
+
     rxBuf_.clear();
     rxPos_ = 0;
 }
@@ -80,42 +96,122 @@ bool WsClient::connect(const std::string& host, int port, const std::string& pat
 {
     close();
 
-    CURL* c = curl_easy_init();
-    if (!c) {
-        errOut = "curl_easy_init falhou";
+    // 1. Resolve DNS via getaddrinfo (sfdnsres)
+    struct addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    char portStr[16];
+    std::snprintf(portStr, sizeof(portStr), "%d", port);
+
+    struct addrinfo* res = nullptr;
+    if (getaddrinfo(host.c_str(), portStr, &hints, &res) != 0 || !res) {
+        errOut = "DNS falhou (gateway.discord.gg)";
         return false;
     }
-    curl_ = c;
 
-    char urlBuf[256];
-    std::snprintf(urlBuf, sizeof(urlBuf), "%s://%s:%d/", (port == 80) ? "http" : "https", host.c_str(), port);
+    // 2. Abre TCP com timeout nao-bloqueante (8s)
+    int fd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) {
+        freeaddrinfo(res);
+        errOut = "socket() falhou";
+        return false;
+    }
 
-    curl_easy_setopt(c, CURLOPT_URL, urlBuf);
-    curl_easy_setopt(c, CURLOPT_CONNECT_ONLY, 1L);
-    curl_easy_setopt(c, CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1));
-    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 10000L);
-    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
-    CURLcode rc = curl_easy_perform(c);
-    if (rc != CURLE_OK) {
+    int crc = ::connect(fd, res->ai_addr, res->ai_addrlen);
+    freeaddrinfo(res);
+
+    if (crc < 0 && errno != EINPROGRESS) {
+        ::close(fd);
+        errOut = "TCP connect falhou";
+        return false;
+    }
+
+    if (crc < 0) {
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        int pr = poll(&pfd, 1, 8000);
+        int soErr = 0;
+        socklen_t soLen = sizeof(soErr);
+        if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) != 0 || soErr != 0) {
+            ::close(fd);
+            errOut = "TCP timeout/recusado";
+            return false;
+        }
+    }
+
+    sockfd_ = fd;
+
+    // 3. Cria contexto e conexao TLS nativa do Switch (ssl:s)
+    u32 tlsVer = hosversionAtLeast(11, 0, 0) ? (SslVersion_TlsV12 | SslVersion_TlsV13) : SslVersion_Auto;
+    Result rc = sslCreateContext(&sslCtx_, tlsVer);
+    if (R_FAILED(rc)) {
         char buf[64];
-        std::snprintf(buf, sizeof(buf), "TLS connect erro (%d)", static_cast<int>(rc));
+        std::snprintf(buf, sizeof(buf), "sslCreateContext 0x%X", static_cast<unsigned int>(rc));
+        errOut = buf;
+        close();
+        return false;
+    }
+    sslCtxOpen_ = true;
+
+    rc = sslContextCreateConnection(&sslCtx_, &sslConn_);
+    if (R_FAILED(rc)) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "sslCreateConn 0x%X", static_cast<unsigned int>(rc));
+        errOut = buf;
+        close();
+        return false;
+    }
+    sslConnOpen_ = true;
+
+    sslConnectionSetOption(&sslConn_, SslOptionType_DoNotCloseSocket, true);
+    sslConnectionSetOption(&sslConn_, SslOptionType_SkipDefaultVerify, true);
+    sslConnectionSetVerifyOption(&sslConn_, 0);
+
+    int outFd = socketSslConnectionSetSocketDescriptor(&sslConn_, sockfd_);
+    if (outFd < 0 && errno != ENOENT) {
+        errOut = "sslSetSocket falhou";
+        close();
+        return false;
+    }
+
+    rc = sslConnectionSetHostName(&sslConn_, host.c_str(), static_cast<u32>(host.size()));
+    if (R_FAILED(rc)) {
+        errOut = "sslSetHostName falhou";
+        close();
+        return false;
+    }
+
+    sslConnectionSetIoMode(&sslConn_, SslIoMode_NonBlocking);
+
+    // 4. TLS Handshake (ate 10s)
+    uint64_t hsDeadline = nowMs() + 10000;
+    while (true) {
+        rc = sslConnectionDoHandshake(&sslConn_, nullptr, nullptr, nullptr, 0);
+        if (R_SUCCEEDED(rc)) break;
+        if (rc == kSslWouldBlock) {
+            if (nowMs() >= hsDeadline) {
+                errOut = "TLS handshake timeout";
+                close();
+                return false;
+            }
+            u32 outEv = 0;
+            sslConnectionPoll(&sslConn_, SslPollEvent_Read | SslPollEvent_Write, &outEv, 150);
+            svcSleepThread(10'000'000ULL);
+            continue;
+        }
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "TLS handshake 0x%X", static_cast<unsigned int>(rc));
         errOut = buf;
         close();
         return false;
     }
 
-    curl_socket_t sock = CURL_SOCKET_BAD;
-    rc = curl_easy_getinfo(c, CURLINFO_ACTIVESOCKET, &sock);
-    if (rc != CURLE_OK || sock == CURL_SOCKET_BAD) {
-        errOut = "Socket ativo invalido";
-        close();
-        return false;
-    }
-    sockfd_ = static_cast<int>(sock);
-
+    // 5. Envia HTTP/1.1 Upgrade WebSocket
     uint8_t keyRaw[16];
     fillRandomBytes(keyRaw, sizeof(keyRaw));
     std::string wsKey = base64Encode(keyRaw, sizeof(keyRaw));
@@ -137,7 +233,7 @@ bool WsClient::connect(const std::string& host, int port, const std::string& pat
         return false;
     }
 
-    // Le cabecalho HTTP 101 Switching Protocols
+    // 6. Le HTTP 101 Switching Protocols
     std::string hdr;
     hdr.reserve(1024);
     uint64_t deadline = nowMs() + 8000;
@@ -165,7 +261,6 @@ bool WsClient::connect(const std::string& host, int port, const std::string& pat
         return false;
     }
 
-    // Guarda bytes extras ja recebidos apos o cabecalho HTTP 101
     if (hdrEnd + 4 < hdr.size()) {
         rxBuf_.assign(hdr.data() + hdrEnd + 4, hdr.size() - (hdrEnd + 4));
         rxPos_ = 0;
@@ -177,26 +272,24 @@ bool WsClient::connect(const std::string& host, int port, const std::string& pat
 
 bool WsClient::sendRawAll(const uint8_t* data, size_t len, int timeoutMs)
 {
-    if (!curl_ || sockfd_ < 0) return false;
+    if (!sslConnOpen_) return false;
     size_t sentTotal = 0;
     uint64_t deadline = nowMs() + static_cast<uint64_t>(timeoutMs);
 
     while (sentTotal < len) {
-        size_t sentNow = 0;
-        CURLcode rc = curl_easy_send(static_cast<CURL*>(curl_), data + sentTotal, len - sentTotal, &sentNow);
-        if (rc == CURLE_OK) {
-            sentTotal += sentNow;
+        u32 written = 0;
+        Result rc = sslConnectionWrite(&sslConn_, data + sentTotal, static_cast<u32>(len - sentTotal), &written);
+        if (R_SUCCEEDED(rc)) {
+            if (written == 0) return false;
+            sentTotal += written;
             continue;
         }
-        if (rc == CURLE_AGAIN) {
+        if (rc == kSslWouldBlock) {
             uint64_t cur = nowMs();
             if (cur >= deadline) return false;
-            struct pollfd pfd{};
-            pfd.fd = sockfd_;
-            pfd.events = POLLOUT;
-            int waitMs = static_cast<int>(std::min<uint64_t>(deadline - cur, 250));
-            int pr = poll(&pfd, 1, waitMs);
-            if (pr < 0) return false;
+            u32 outEv = 0;
+            u32 waitMs = static_cast<u32>(std::min<uint64_t>(deadline - cur, 250));
+            sslConnectionPoll(&sslConn_, SslPollEvent_Write, &outEv, waitMs);
             continue;
         }
         return false;
@@ -206,9 +299,8 @@ bool WsClient::sendRawAll(const uint8_t* data, size_t len, int timeoutMs)
 
 int WsClient::recvRawSome(uint8_t* dst, size_t maxLen, int timeoutMs)
 {
-    if (!curl_ || sockfd_ < 0) return -1;
+    if (!sslConnOpen_) return -1;
 
-    // 1. Primeiro drena o buffer residual do handshake/leitura anterior
     if (rxPos_ < rxBuf_.size()) {
         size_t avail = rxBuf_.size() - rxPos_;
         size_t take = std::min(avail, maxLen);
@@ -221,39 +313,31 @@ int WsClient::recvRawSome(uint8_t* dst, size_t maxLen, int timeoutMs)
         return static_cast<int>(take);
     }
 
-    // 2. Tenta leitura direta (SSL pode ja ter dados descriptografados em buffer interno)
-    size_t nread = 0;
-    CURLcode rc = curl_easy_recv(static_cast<CURL*>(curl_), dst, maxLen, &nread);
-    if (rc == CURLE_OK) {
+    u32 nread = 0;
+    Result rc = sslConnectionRead(&sslConn_, dst, static_cast<u32>(maxLen), &nread);
+    if (R_SUCCEEDED(rc)) {
         return (nread == 0) ? -1 : static_cast<int>(nread);
     }
-    if (rc != CURLE_AGAIN) {
+    if (rc != kSslWouldBlock) {
         return -1;
     }
 
     if (timeoutMs <= 0) return 0;
 
-    // 3. Aguarda dados no socket via poll()
-    struct pollfd pfd{};
-    pfd.fd = sockfd_;
-    pfd.events = POLLIN;
-    int pr = poll(&pfd, 1, timeoutMs);
-    if (pr < 0) return -1;
-    if (pr == 0) return 0;
-    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-        // Ainda tenta ler dados pendentes (ex: frame CLOSE) antes de falhar
-        nread = 0;
-        rc = curl_easy_recv(static_cast<CURL*>(curl_), dst, maxLen, &nread);
-        if (rc == CURLE_OK && nread > 0) return static_cast<int>(nread);
-        return -1;
+    u32 outEv = 0;
+    rc = sslConnectionPoll(&sslConn_, SslPollEvent_Read, &outEv, static_cast<u32>(timeoutMs));
+    if (R_FAILED(rc)) return -1;
+    if ((outEv & SslPollEvent_Read) == 0) {
+        if (outEv & SslPollEvent_Except) return -1;
+        return 0;
     }
 
     nread = 0;
-    rc = curl_easy_recv(static_cast<CURL*>(curl_), dst, maxLen, &nread);
-    if (rc == CURLE_OK) {
+    rc = sslConnectionRead(&sslConn_, dst, static_cast<u32>(maxLen), &nread);
+    if (R_SUCCEEDED(rc)) {
         return (nread == 0) ? -1 : static_cast<int>(nread);
     }
-    if (rc == CURLE_AGAIN) return 0;
+    if (rc == kSslWouldBlock) return 0;
     return -1;
 }
 
@@ -280,10 +364,7 @@ bool WsClient::drainAndCapture(uint64_t totalLen, std::string& headOut, std::str
     if (totalLen <= kMaxFullBuffer && !truncatedOut && headOut.size() + totalLen <= kMaxFullBuffer) {
         size_t oldSize = headOut.size();
         headOut.resize(oldSize + static_cast<size_t>(totalLen));
-        if (!readExact(reinterpret_cast<uint8_t*>(&headOut[oldSize]), static_cast<size_t>(totalLen), timeoutMs)) {
-            return false;
-        }
-        return true;
+        return readExact(reinterpret_cast<uint8_t*>(&headOut[oldSize]), static_cast<size_t>(totalLen), timeoutMs);
     }
 
     truncatedOut = true;
@@ -303,7 +384,6 @@ bool WsClient::drainAndCapture(uint64_t totalLen, std::string& headOut, std::str
             headOut.append(reinterpret_cast<const char*>(chunk), add);
         }
 
-        // Mantem os ultimos kTailKeepBytes bytes (onde o Discord geralmente coloca "s":<seq>,"t":"READY")
         if (got >= kTailKeepBytes) {
             tailOut.assign(reinterpret_cast<const char*>(chunk + got - kTailKeepBytes), kTailKeepBytes);
         } else {
@@ -417,7 +497,6 @@ WsPollStatus WsClient::pollMessage(int timeoutMs, std::string& outHead, std::str
             if (!readExact(maskKey, 4, 5000)) { open_ = false; return WsPollStatus::Error; }
         }
 
-        // Control frames (PING / PONG / CLOSE)
         if (opcode >= 0x8) {
             std::string ctrl;
             if (payLen > 0 && payLen <= 256) {
@@ -438,14 +517,14 @@ WsPollStatus WsClient::pollMessage(int timeoutMs, std::string& outHead, std::str
                 }
             }
 
-            if (opcode == 0x9) {  // PING -> PONG
+            if (opcode == 0x9) {
                 sendPong(ctrl);
                 continue;
             }
-            if (opcode == 0xA) {  // PONG
+            if (opcode == 0xA) {
                 continue;
             }
-            if (opcode == 0x8) {  // CLOSE
+            if (opcode == 0x8) {
                 if (ctrl.size() >= 2) {
                     outCloseCode = (static_cast<uint16_t>(static_cast<uint8_t>(ctrl[0])) << 8) |
                                    static_cast<uint16_t>(static_cast<uint8_t>(ctrl[1]));
@@ -457,7 +536,6 @@ WsPollStatus WsClient::pollMessage(int timeoutMs, std::string& outHead, std::str
             continue;
         }
 
-        // Data frame (TEXT 0x1, BINARY 0x2, CONTINUATION 0x0)
         if (payLen > 0) {
             if (!drainAndCapture(payLen, outHead, outTail, outTruncated, 15000)) {
                 open_ = false;

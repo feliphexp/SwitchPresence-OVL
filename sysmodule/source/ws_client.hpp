@@ -1,5 +1,6 @@
 #pragma once
 
+#include <switch.h>
 #include <cstdint>
 #include <string>
 
@@ -12,8 +13,8 @@ enum class WsPollStatus {
     Error
 };
 
-// Cliente WebSocket RFC 6455 minimalista sobre libcurl (CURLOPT_CONNECT_ONLY + ssl:s nativo do Switch).
-// Frames maiores que kMaxBufferedBytes sao drenados em streaming mantendo inicio+fim para caber em 1 MB de heap.
+// Cliente WebSocket RFC 6455 ultra-leve usando apenas socket + ssl nativos do libnx (zero libcurl/mbedtls!).
+// Frames maiores que 8 KB sao drenados em streaming mantendo inicio+fim para caber em 256 KB de heap.
 class WsClient {
 public:
     WsClient() = default;
@@ -30,7 +31,6 @@ public:
     bool sendPong(const std::string& payload);
     void sendClose(uint16_t code);
 
-    // Aguarda ate timeoutMs por um frame completo (trata PING/PONG/fragmentos automaticamente)
     WsPollStatus pollMessage(int timeoutMs, std::string& outHead, std::string& outTail, bool& outTruncated, uint16_t& outCloseCode);
 
 private:
@@ -40,7 +40,11 @@ private:
     bool drainAndCapture(uint64_t totalLen, std::string& headOut, std::string& tailOut, bool& truncatedOut, int timeoutMs);
     bool sendFrame(uint8_t opcode, const uint8_t* payload, size_t len);
 
-    void* curl_ = nullptr;
+    SslContext sslCtx_{};
+    SslConnection sslConn_{};
+    bool sslCtxOpen_ = false;
+    bool sslConnOpen_ = false;
+
     int sockfd_ = -1;
     bool open_ = false;
     bool closeSent_ = false;
