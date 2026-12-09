@@ -10,8 +10,8 @@ namespace sp {
 
 namespace {
 
-// Stack dedicada para a thread libnx (64 KB eh suficiente para libcurl + mbedTLS + scanner)
-constexpr size_t kWorkerStackSize = 0x10000;
+// Stack enxuta dedicada para a thread libnx (48 KB: seguro para libcurl + mbedTLS + scanner sem estourar heap do ovlloader)
+constexpr size_t kWorkerStackSize = 0xC000;
 
 size_t discardWriteCallback(void* ptr, size_t size, size_t nmemb, void* userdata)
 {
@@ -38,6 +38,59 @@ bool isDiscordWebhookUrl(const std::string& url)
            url.find("discordapp.com/api/webhooks/") != std::string::npos;
 }
 
+// Inicializa rede enxuta + csrng (necessario para HTTPS/mbedTLS com SM fechado) sob demanda
+struct ScopedNetworkSession {
+    bool socketOk = false;
+    bool csrngOk  = false;
+    bool curlOk   = false;
+    Result socketRc = 0;
+
+    ScopedNetworkSession()
+    {
+        if (R_FAILED(smInitialize())) {
+            return;
+        }
+
+        // SocketInitConfig super enxuta para o heap limitado do nx-ovlloader (~2MB-6MB)
+        SocketInitConfig sockCfg = *socketGetDefaultInitConfig();
+        sockCfg.tcp_tx_buf_size     = 0x800;
+        sockCfg.tcp_rx_buf_size     = 0x800;
+        sockCfg.tcp_tx_buf_max_size = 0x2000;
+        sockCfg.tcp_rx_buf_max_size = 0x2000;
+        sockCfg.udp_tx_buf_size     = 0x800;
+        sockCfg.udp_rx_buf_size     = 0x800;
+        sockCfg.sb_efficiency       = 1;
+        sockCfg.num_bsd_sessions    = 1;
+        sockCfg.bsd_service_type    = BsdServiceType_User;
+
+        socketRc = socketInitialize(&sockCfg);
+        socketOk = R_SUCCEEDED(socketRc);
+        if (socketOk) {
+            csrngOk = R_SUCCEEDED(csrngInitialize());
+        }
+        smExit();
+
+        if (socketOk) {
+            curlOk = (curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
+        }
+    }
+
+    ~ScopedNetworkSession()
+    {
+        if (curlOk) {
+            curl_global_cleanup();
+        }
+        if (csrngOk) {
+            csrngExit();
+        }
+        if (socketOk) {
+            socketExit();
+        }
+    }
+
+    bool ready() const { return socketOk && curlOk; }
+};
+
 }  // namespace
 
 PresenceWorker::PresenceWorker()
@@ -48,45 +101,6 @@ PresenceWorker::PresenceWorker()
 PresenceWorker::~PresenceWorker()
 {
     joinIfRunning();
-    exitNetwork();
-}
-
-bool PresenceWorker::initNetwork()
-{
-    if (netInitialized_) return true;
-
-    // SocketInitConfig super enxuta para o heap limitado do nx-ovlloader (~4MB-6MB)
-    SocketInitConfig sockCfg = *socketGetDefaultInitConfig();
-    sockCfg.tcp_tx_buf_size     = 0x800;
-    sockCfg.tcp_rx_buf_size     = 0x800;
-    sockCfg.tcp_tx_buf_max_size = 0x4000;
-    sockCfg.tcp_rx_buf_max_size = 0x4000;
-    sockCfg.udp_tx_buf_size     = 0x800;
-    sockCfg.udp_rx_buf_size     = 0x800;
-    sockCfg.sb_efficiency       = 1;
-    sockCfg.num_bsd_sessions    = 2;
-    sockCfg.bsd_service_type    = BsdServiceType_User;
-
-    if (R_FAILED(socketInitialize(&sockCfg))) {
-        mutexLock(&mutex_);
-        statusText_ = "Erro ao inicializar sockets (heap)";
-        mutexUnlock(&mutex_);
-        return false;
-    }
-
-    curl_global_init(CURL_GLOBAL_DEFAULT);
-    netInitialized_ = true;
-    return true;
-}
-
-void PresenceWorker::exitNetwork()
-{
-    joinIfRunning();
-    if (netInitialized_) {
-        curl_global_cleanup();
-        socketExit();
-        netInitialized_ = false;
-    }
 }
 
 void PresenceWorker::joinIfRunning()
@@ -110,12 +124,14 @@ bool PresenceWorker::startScanCardsNX(const AppConfig& cfg)
     mutexUnlock(&mutex_);
 
     state_.store(WorkerState::ScanningCardsNX);
+    revision_.fetch_add(1);
 
     if (R_FAILED(threadCreate(&workerThread_, &PresenceWorker::threadEntry, this, nullptr, kWorkerStackSize, 0x2C, -2))) {
         state_.store(WorkerState::Idle);
         mutexLock(&mutex_);
         statusText_ = "Erro ao criar thread de scanner";
         mutexUnlock(&mutex_);
+        revision_.fetch_add(1);
         return false;
     }
     threadCreated_ = true;
@@ -136,12 +152,14 @@ bool PresenceWorker::startSendPresence(const AppConfig& cfg, const ActiveGameInf
     mutexUnlock(&mutex_);
 
     state_.store(offline ? WorkerState::SendingOffline : WorkerState::SendingOnline);
+    revision_.fetch_add(1);
 
     if (R_FAILED(threadCreate(&workerThread_, &PresenceWorker::threadEntry, this, nullptr, kWorkerStackSize, 0x2C, -2))) {
         state_.store(WorkerState::Idle);
         mutexLock(&mutex_);
         statusText_ = "Erro ao criar thread de rede";
         mutexUnlock(&mutex_);
+        revision_.fetch_add(1);
         return false;
     }
     threadCreated_ = true;
@@ -179,6 +197,7 @@ void PresenceWorker::runJob()
     }
 
     state_.store(WorkerState::Idle);
+    revision_.fetch_add(1);
 }
 
 std::string PresenceWorker::buildDiscordWebhookPayload(
@@ -194,41 +213,36 @@ std::string PresenceWorker::buildDiscordWebhookPayload(
 
     std::string isoTime = formatIso8601Utc(std::time(nullptr));
     int embedColor = offline ? 0x6B7280 : (game.isHomeMenu ? 0xA855F7 : 0x7C3AED);
-    std::string title = offline ? "Nintendo Switch — Offline / Encerrado" : ("Jogando: " + game.gameName);
+    std::string title = offline ? "Nintendo Switch - Offline / Encerrado" : ("Jogando: " + game.gameName);
     std::string desc = offline
-        ? "Sessao de jogo encerrada no Nintendo Switch."
-        : ("**Publisher:** " + game.publisher + "\\n**Title ID:** `" + game.titleIdHex + "`");
+        ? jsonEscape("Sessao de jogo encerrada no Nintendo Switch.")
+        : ("**Publisher:** " + jsonEscape(game.publisher) + "\\n**Title ID:** `" + jsonEscape(game.titleIdHex) + "`");
 
     std::string batteryStr = game.batteryAvailable ? (std::to_string(game.batteryPercent) + "%") : "N/A";
     std::string cardsNxField = (cfg.accountSource == AccountSource::ManualConfig)
         ? "Modo Manual (INI)"
         : acc.safeUiSummary();
 
-    char buf[2048];
-    std::snprintf(
-        buf, sizeof(buf),
-        "{\"username\":\"%s\",\"embeds\":[{"
-        "\"title\":\"%s\","
-        "\"description\":\"%s\","
-        "\"color\":%d,"
-        "\"fields\":["
-        "{\"name\":\"Status\",\"value\":\"%s\",\"inline\":true},"
-        "{\"name\":\"Bateria\",\"value\":\"%s\",\"inline\":true},"
-        "{\"name\":\"Conta CardsNX\",\"value\":\"%s\",\"inline\":false}"
-        "],"
-        "\"footer\":{\"text\":\"SwitchPresence-OVL\"},"
-        "\"timestamp\":\"%s\""
-        "}]}",
-        jsonEscape(effectiveUser).c_str(),
-        jsonEscape(title).c_str(),
-        offline ? jsonEscape(desc).c_str() : ("**Publisher:** " + jsonEscape(game.publisher) + "\\n**Title ID:** `" + jsonEscape(game.titleIdHex) + "`").c_str(),
-        embedColor,
-        offline ? "Offline" : (game.isHomeMenu ? "Menu Principal" : "Em Jogo"),
-        jsonEscape(batteryStr).c_str(),
-        jsonEscape(cardsNxField).c_str(),
-        isoTime.c_str());
-
-    return std::string(buf);
+    std::string out;
+    out.reserve(768);
+    out += "{\"username\":\"";
+    out += jsonEscape(effectiveUser);
+    out += "\",\"embeds\":[{\"title\":\"";
+    out += jsonEscape(title);
+    out += "\",\"description\":\"";
+    out += desc;
+    out += "\",\"color\":";
+    out += std::to_string(embedColor);
+    out += ",\"fields\":[{\"name\":\"Status\",\"value\":\"";
+    out += offline ? "Offline" : (game.isHomeMenu ? "Menu Principal" : "Em Jogo");
+    out += "\",\"inline\":true},{\"name\":\"Bateria\",\"value\":\"";
+    out += jsonEscape(batteryStr);
+    out += "\",\"inline\":true},{\"name\":\"Conta CardsNX\",\"value\":\"";
+    out += jsonEscape(cardsNxField);
+    out += "\",\"inline\":false}],\"footer\":{\"text\":\"SwitchPresence-OVL\"},\"timestamp\":\"";
+    out += isoTime;
+    out += "\"}]}";
+    return out;
 }
 
 std::string PresenceWorker::buildCustomJsonPayload(
@@ -240,54 +254,43 @@ std::string PresenceWorker::buildCustomJsonPayload(
         effectiveUser = acc.displayName();
     }
 
-    char buf[2048];
+    std::string out;
+    out.reserve(768);
+    out += "{\"status\":\"";
+    out += offline ? "offline" : "online";
+    out += "\",\"title_id\":\"";
+    out += jsonEscape(game.titleIdHex);
+    out += "\",\"game_name\":\"";
+    out += jsonEscape(offline ? "Offline" : game.gameName);
+    out += "\",\"publisher\":\"";
+    out += jsonEscape(offline ? "" : game.publisher);
+    out += "\",\"is_home_menu\":";
+    out += game.isHomeMenu ? "true" : "false";
+    out += ",\"timestamp\":";
+    out += std::to_string(static_cast<long long>(now));
+    out += ",\"battery_percent\":";
+    out += std::to_string(static_cast<unsigned int>(game.batteryPercent));
+    out += ",\"username\":\"";
+    out += jsonEscape(effectiveUser);
+    out += "\",\"account_source\":\"";
+    out += AppConfig::accountSourceToString(cfg.accountSource);
+    out += "\",\"cardsnx_account\":{\"found\":";
+    out += acc.found ? "true" : "false";
+    out += ",\"user_id\":\"";
+    out += jsonEscape(acc.userId);
+    out += "\",\"username\":\"";
+    out += jsonEscape(acc.username);
+    out += "\",\"global_name\":\"";
+    out += jsonEscape(acc.globalName);
+    out += "\"},\"discord_token_present\":";
+    out += effectiveToken.empty() ? "false" : "true";
     if (cfg.sendTokenInCustomJson && !effectiveToken.empty()) {
-        std::snprintf(
-            buf, sizeof(buf),
-            "{\"status\":\"%s\",\"title_id\":\"%s\",\"game_name\":\"%s\",\"publisher\":\"%s\","
-            "\"is_home_menu\":%s,\"timestamp\":%lld,\"battery_percent\":%u,"
-            "\"username\":\"%s\",\"account_source\":\"%s\","
-            "\"cardsnx_account\":{\"found\":%s,\"user_id\":\"%s\",\"username\":\"%s\",\"global_name\":\"%s\"},"
-            "\"discord_token_present\":true,\"token\":\"%s\"}",
-            offline ? "offline" : "online",
-            jsonEscape(game.titleIdHex).c_str(),
-            jsonEscape(offline ? "Offline" : game.gameName).c_str(),
-            jsonEscape(offline ? "" : game.publisher).c_str(),
-            game.isHomeMenu ? "true" : "false",
-            static_cast<long long>(now),
-            static_cast<unsigned int>(game.batteryPercent),
-            jsonEscape(effectiveUser).c_str(),
-            AppConfig::accountSourceToString(cfg.accountSource),
-            acc.found ? "true" : "false",
-            jsonEscape(acc.userId).c_str(),
-            jsonEscape(acc.username).c_str(),
-            jsonEscape(acc.globalName).c_str(),
-            jsonEscape(effectiveToken).c_str());
-    } else {
-        std::snprintf(
-            buf, sizeof(buf),
-            "{\"status\":\"%s\",\"title_id\":\"%s\",\"game_name\":\"%s\",\"publisher\":\"%s\","
-            "\"is_home_menu\":%s,\"timestamp\":%lld,\"battery_percent\":%u,"
-            "\"username\":\"%s\",\"account_source\":\"%s\","
-            "\"cardsnx_account\":{\"found\":%s,\"user_id\":\"%s\",\"username\":\"%s\",\"global_name\":\"%s\"},"
-            "\"discord_token_present\":%s}",
-            offline ? "offline" : "online",
-            jsonEscape(game.titleIdHex).c_str(),
-            jsonEscape(offline ? "Offline" : game.gameName).c_str(),
-            jsonEscape(offline ? "" : game.publisher).c_str(),
-            game.isHomeMenu ? "true" : "false",
-            static_cast<long long>(now),
-            static_cast<unsigned int>(game.batteryPercent),
-            jsonEscape(effectiveUser).c_str(),
-            AppConfig::accountSourceToString(cfg.accountSource),
-            acc.found ? "true" : "false",
-            jsonEscape(acc.userId).c_str(),
-            jsonEscape(acc.username).c_str(),
-            jsonEscape(acc.globalName).c_str(),
-            effectiveToken.empty() ? "false" : "true");
+        out += ",\"token\":\"";
+        out += jsonEscape(effectiveToken);
+        out += "\"";
     }
-
-    return std::string(buf);
+    out += "}";
+    return out;
 }
 
 SendResult PresenceWorker::performHttpPost(
@@ -295,12 +298,7 @@ SendResult PresenceWorker::performHttpPost(
 {
     SendResult res;
 
-    if (!netInitialized_) {
-        res.message = "Rede nao inicializada (erro de socket)";
-        return res;
-    }
-
-    // 1. Resolve prioridade e fallback da credencial / destino
+    // 1. Resolve prioridade e fallback da credencial / destino ANTES de alocar sockets
     std::string targetUrl;
     std::string effectiveToken;
 
@@ -329,12 +327,21 @@ SendResult PresenceWorker::performHttpPost(
         return res;
     }
 
-    // 2. Monta corpo JSON conforme o modo selecionado
+    // 2. Inicializa sockets enxutos + csrng + curl apenas durante este envio
+    ScopedNetworkSession net;
+    if (!net.ready()) {
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "Erro socket/heap (0x%X)", static_cast<unsigned int>(net.socketRc));
+        res.message = msg;
+        return res;
+    }
+
+    // 3. Monta corpo JSON conforme o modo selecionado
     std::string body = (cfg.mode == PayloadMode::DiscordWebhook)
         ? buildDiscordWebhookPayload(cfg, game, acc, offline)
         : buildCustomJsonPayload(cfg, game, acc, offline, effectiveToken);
 
-    // 3. Executa HTTP POST via libcurl com timeouts curtos e buffers enxutos
+    // 4. Executa HTTP POST via libcurl com timeouts curtos e buffers enxutos
     CURL* curl = curl_easy_init();
     if (!curl) {
         res.message = "Erro: curl_easy_init() falhou (memoria)";

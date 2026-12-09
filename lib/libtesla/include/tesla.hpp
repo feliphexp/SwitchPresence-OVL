@@ -342,8 +342,9 @@ namespace tsl {
                 std::string lastHeader = "";
                 for (auto& line : lines) {
                     line.erase(std::remove_if(line.begin(), line.end(), ::isspace), line.end());
+                    if (line.empty()) continue;
 
-                    if (line[0] == '[' && line[line.size() - 1] == ']') {
+                    if (line.size() >= 2 && line.front() == '[' && line.back() == ']') {
                         lastHeader = line.substr(1, line.size() - 2);
                         iniData.emplace(lastHeader, std::map<std::string, std::string>{});
                     }
@@ -3270,7 +3271,7 @@ namespace tsl {
          * @return Reference to the Gui
          */
         std::unique_ptr<tsl::Gui>& changeTo(std::unique_ptr<tsl::Gui>&& gui) {
-            if (this->m_guiStack.top() != nullptr && this->m_guiStack.top()->m_focusedElement != nullptr)
+            if (!this->m_guiStack.empty() && this->m_guiStack.top() != nullptr && this->m_guiStack.top()->m_focusedElement != nullptr)
                 this->m_guiStack.top()->m_focusedElement->resetClickAnimation();
 
             gui->m_topElement = gui->createUI();
@@ -3523,7 +3524,7 @@ namespace tsl {
         shData.running = true;
 
         Thread backgroundThread;
-        threadCreate(&backgroundThread, impl::backgroundEventPoller, &shData, nullptr, 0x1000, 0x2c, -2);
+        threadCreate(&backgroundThread, impl::backgroundEventPoller, &shData, nullptr, 0x4000, 0x2c, -2);
         threadStart(&backgroundThread);
 
         eventCreate(&shData.comboEvent, false);
@@ -3630,6 +3631,13 @@ extern "C" {
         tsl::hlp::doWithSmSession([]{
             ASSERT_FATAL(fsInitialize());
             ASSERT_FATAL(hidInitialize());                          // Controller inputs and Touch
+            ASSERT_FATAL(setsysInitialize());                       // Settings querying
+            if (hosversionGet() == 0) {
+                SetSysFirmwareVersion fw{};
+                if (R_SUCCEEDED(setsysGetFirmwareVersion(&fw))) {
+                    hosversionSet(MAKEHOSVERSION(fw.major, fw.minor, fw.micro));
+                }
+            }
             if (hosversionAtLeast(16,0,0)) {
                 ASSERT_FATAL(plInitialize(PlServiceType_User));     // Font data. Use pl:u for 16.0.0+
             } else {
@@ -3637,7 +3645,6 @@ extern "C" {
             }
             ASSERT_FATAL(pmdmntInitialize());                       // PID querying
             ASSERT_FATAL(hidsysInitialize());                       // Focus control
-            ASSERT_FATAL(setsysInitialize());                       // Settings querying
         });
     }
 

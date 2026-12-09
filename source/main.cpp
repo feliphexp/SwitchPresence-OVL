@@ -12,6 +12,7 @@
 #include "presence_client.hpp"
 
 #include <cstdio>
+#include <cstdint>
 #include <string>
 
 namespace {
@@ -26,15 +27,9 @@ public:
     {
         sp::loadConfig(g_config);
         g_game = sp::detectActiveGameAndBattery();
+        pendingInitialScan_ = true;
         pendingAutoSend_ = g_config.autoSendOnOpen;
-
-        // Dispara varredura da conta CardsNX em background logo ao abrir
-        if (!g_worker.startScanCardsNX(g_config)) {
-            if (pendingAutoSend_) {
-                pendingAutoSend_ = false;
-                g_worker.startSendPresence(g_config, g_game, false);
-            }
-        }
+        refreshUiCache(true);
     }
 
     ~MainPresenceGui() override
@@ -44,52 +39,24 @@ public:
 
     tsl::elm::Element* createUI() override
     {
-        auto* frame = new tsl::elm::OverlayFrame("SwitchPresence-OVL", "v1.0.0  •  CardsNX + Webhook");
+        auto* frame = new tsl::elm::OverlayFrame("SwitchPresence-OVL", "v1.0.1  •  CardsNX + Webhook");
         auto* list = new tsl::elm::List();
 
-        // 1. Painel de cabecalho: Jogo ativo, Title ID, Bateria, Conta CardsNX e Feedback em tempo real
+        // 1. Painel de cabecalho (usa cache pre-formatado: zero alocacoes e zero locks no draw a 60 FPS)
         list->addItem(new tsl::elm::CustomDrawer([this](tsl::gfx::Renderer* r, s32 x, s32 y, s32 w, s32 h) {
             (void)h;
-            const auto colAccent  = r->a({0xC, 0x8, 0xF, 0xF});  // Violeta claro
+            const auto colAccent  = r->a({0xC, 0x8, 0xF, 0xF});
             const auto colTitle   = r->a(tsl::style::color::ColorText);
             const auto colMuted   = r->a({0xA, 0xA, 0xB, 0xF});
             const auto colOk      = r->a({0x5, 0xF, 0x8, 0xF});
             const auto colWarn    = r->a({0xF, 0xB, 0x4, 0xF});
 
-            // Jogo detectado
-            std::string gameLine = sp::truncateUi(g_game.gameName, 30);
-            r->drawString(gameLine.c_str(), false, x + 6, y + 22, 19, colTitle);
-
-            // Title ID + Bateria
-            char metaBuf[96];
-            if (g_game.batteryAvailable) {
-                std::snprintf(metaBuf, sizeof(metaBuf), "TID: %s  |  Bat: %u%%",
-                              g_game.titleIdHex.c_str(), static_cast<unsigned int>(g_game.batteryPercent));
-            } else {
-                std::snprintf(metaBuf, sizeof(metaBuf), "TID: %s  |  Bat: N/A", g_game.titleIdHex.c_str());
-            }
-            r->drawString(metaBuf, false, x + 6, y + 44, 15, colMuted);
-
-            // Publisher
-            std::string pubLine = "Pub: " + sp::truncateUi(g_game.publisher, 32);
-            r->drawString(pubLine.c_str(), false, x + 6, y + 64, 14, colMuted);
-
-            // Status da conta CardsNX (token sempre mascarado!)
-            sp::CardsNxAccount acc = g_worker.getCardsNxAccount();
-            std::string accLine = sp::truncateUi(acc.safeUiSummary(), 38);
-            r->drawString(accLine.c_str(), false, x + 6, y + 88, 15, acc.found ? colOk : colWarn);
-
-            // URL configurada (truncada)
-            std::string urlDisplay = g_config.webhookUrl.empty()
-                ? "URL: (nao configurada no config.ini)"
-                : ("URL: " + sp::truncateUi(g_config.webhookUrl, 34));
-            r->drawString(urlDisplay.c_str(), false, x + 6, y + 108, 14, colMuted);
-
-            // Feedback em tempo real do worker HTTP/Scanner
-            std::string stLine = "Status: " + sp::truncateUi(g_worker.getStatusText(), 34);
-            r->drawString(stLine.c_str(), false, x + 6, y + 132, 15, colAccent);
-
-            // Linha separadora sutil
+            r->drawString(uiGameLine_.c_str(), false, x + 6, y + 22, 19, colTitle);
+            r->drawString(uiMetaLine_.c_str(), false, x + 6, y + 44, 15, colMuted);
+            r->drawString(uiPubLine_.c_str(), false, x + 6, y + 64, 14, colMuted);
+            r->drawString(uiAccLine_.c_str(), false, x + 6, y + 88, 15, uiAccFound_ ? colOk : colWarn);
+            r->drawString(uiUrlLine_.c_str(), false, x + 6, y + 108, 14, colMuted);
+            r->drawString(uiStatusLine_.c_str(), false, x + 6, y + 132, 15, colAccent);
             r->drawRect(x + 4, y + 144, w - 8, 1, r->a({0x5, 0x3, 0x8, 0xF}));
         }), 150);
 
@@ -97,10 +64,11 @@ public:
         list->addItem(new tsl::elm::CategoryHeader("Acoes de Presence"));
 
         btnSendNow_ = new tsl::elm::ListItem("Enviar Status Agora", "Online");
-        btnSendNow_->setClickListener([](u64 keys) {
+        btnSendNow_->setClickListener([this](u64 keys) {
             if (keys & HidNpadButton_A) {
                 g_game = sp::detectActiveGameAndBattery();
                 g_worker.startSendPresence(g_config, g_game, false);
+                refreshUiCache(true);
                 return true;
             }
             return false;
@@ -108,10 +76,11 @@ public:
         list->addItem(btnSendNow_);
 
         btnSendOffline_ = new tsl::elm::ListItem("Enviar Status: Offline / Encerrado");
-        btnSendOffline_->setClickListener([](u64 keys) {
+        btnSendOffline_->setClickListener([this](u64 keys) {
             if (keys & HidNpadButton_A) {
                 g_game = sp::detectActiveGameAndBattery();
                 g_worker.startSendPresence(g_config, g_game, true);
+                refreshUiCache(true);
                 return true;
             }
             return false;
@@ -119,11 +88,12 @@ public:
         list->addItem(btnSendOffline_);
 
         btnReloadCardsNx_ = new tsl::elm::ListItem("Recarregar Conta CardsNX", "SD Scan");
-        btnReloadCardsNx_->setClickListener([](u64 keys) {
+        btnReloadCardsNx_->setClickListener([this](u64 keys) {
             if (keys & HidNpadButton_A) {
                 sp::loadConfig(g_config);
                 g_game = sp::detectActiveGameAndBattery();
                 g_worker.startScanCardsNX(g_config);
+                refreshUiCache(true);
                 return true;
             }
             return false;
@@ -140,6 +110,7 @@ public:
                 g_config.accountSource = static_cast<sp::AccountSource>(next);
                 itemAccountSource_->setValue(sp::AppConfig::accountSourceLabel(g_config.accountSource));
                 sp::saveConfig(g_config);
+                refreshUiCache(true);
                 return true;
             }
             return false;
@@ -182,13 +153,50 @@ public:
 
     void update() override
     {
-        // Quando o scan inicial do CardsNX terminar e auto_send_on_open=1, envia automaticamente!
-        if (pendingAutoSend_ && !g_worker.isBusy()) {
+        // Dispara o scan inicial do CardsNX somente depois que a UI ja abriu com seguranca
+        if (pendingInitialScan_) {
+            pendingInitialScan_ = false;
+            if (!g_worker.startScanCardsNX(g_config) && pendingAutoSend_) {
+                pendingAutoSend_ = false;
+                g_worker.startSendPresence(g_config, g_game, false);
+            }
+        } else if (pendingAutoSend_ && !g_worker.isBusy()) {
             pendingAutoSend_ = false;
             g_worker.startSendPresence(g_config, g_game, false);
         }
 
-        // Atualiza texto de estado no botao de envio sem bloquear o loop de renderizacao
+        uint32_t rev = g_worker.revision();
+        if (rev != lastWorkerRev_) {
+            lastWorkerRev_ = rev;
+            refreshUiCache(false);
+        }
+    }
+
+private:
+    void refreshUiCache(bool refreshGameAndUrl)
+    {
+        if (refreshGameAndUrl) {
+            uiGameLine_ = sp::truncateUi(g_game.gameName, 30);
+
+            char metaBuf[96];
+            if (g_game.batteryAvailable) {
+                std::snprintf(metaBuf, sizeof(metaBuf), "TID: %s  |  Bat: %u%%",
+                              g_game.titleIdHex.c_str(), static_cast<unsigned int>(g_game.batteryPercent));
+            } else {
+                std::snprintf(metaBuf, sizeof(metaBuf), "TID: %s  |  Bat: N/A", g_game.titleIdHex.c_str());
+            }
+            uiMetaLine_ = metaBuf;
+            uiPubLine_ = "Pub: " + sp::truncateUi(g_game.publisher, 32);
+            uiUrlLine_ = g_config.webhookUrl.empty()
+                ? "URL: (nao configurada no config.ini)"
+                : ("URL: " + sp::truncateUi(g_config.webhookUrl, 34));
+        }
+
+        sp::CardsNxAccount acc = g_worker.getCardsNxAccount();
+        uiAccFound_ = acc.found;
+        uiAccLine_ = sp::truncateUi(acc.safeUiSummary(), 38);
+        uiStatusLine_ = "Status: " + sp::truncateUi(g_worker.getStatusText(), 34);
+
         if (btnSendNow_) {
             switch (g_worker.state()) {
                 case sp::WorkerState::SendingOnline:
@@ -204,8 +212,18 @@ public:
         }
     }
 
-private:
+    bool pendingInitialScan_ = false;
     bool pendingAutoSend_ = false;
+    uint32_t lastWorkerRev_ = 0;
+
+    bool uiAccFound_ = false;
+    std::string uiGameLine_;
+    std::string uiMetaLine_;
+    std::string uiPubLine_;
+    std::string uiAccLine_;
+    std::string uiUrlLine_;
+    std::string uiStatusLine_;
+
     tsl::elm::ListItem* btnSendNow_ = nullptr;
     tsl::elm::ListItem* btnSendOffline_ = nullptr;
     tsl::elm::ListItem* btnReloadCardsNx_ = nullptr;
@@ -217,26 +235,33 @@ class SwitchPresenceOverlay : public tsl::Overlay {
 public:
     void initServices() override
     {
-        pmdmntInitialize();
-        pminfoInitialize();
-        nsInitialize();
-        psmInitialize();
-        g_worker.initNetwork();
+        // libtesla ja inicializa fs, hid, pl, pmdmnt, hidsys e setsys em __appInit().
+        // Aqui montamos o SD (necessario para sdmc:/) e inicializamos time para timestamps reais.
+        timeReady_ = R_SUCCEEDED(timeInitialize());
+        sdmcMounted_ = (fsdevMountSdmc() == 0);
     }
 
     void exitServices() override
     {
-        g_worker.exitNetwork();
-        psmExit();
-        nsExit();
-        pminfoExit();
-        pmdmntExit();
+        g_worker.joinIfRunning();
+        if (sdmcMounted_) {
+            fsdevUnmountAll();
+            sdmcMounted_ = false;
+        }
+        if (timeReady_) {
+            timeExit();
+            timeReady_ = false;
+        }
     }
 
     std::unique_ptr<tsl::Gui> loadInitialGui() override
     {
         return initially<MainPresenceGui>();
     }
+
+private:
+    bool timeReady_ = false;
+    bool sdmcMounted_ = false;
 };
 
 }  // namespace

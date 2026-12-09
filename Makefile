@@ -19,7 +19,7 @@ INCLUDES	:=	include lib/libtesla/include
 
 APP_TITLE	:=	SwitchPresence-OVL
 APP_AUTHOR	:=	FNS Oficial
-APP_VERSION	:=	1.0.0
+APP_VERSION	:=	1.0.1
 NO_ICON		:=	1
 
 #---------------------------------------------------------------------------------
@@ -29,13 +29,14 @@ NO_ICON		:=	1
 #---------------------------------------------------------------------------------
 ARCH		:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
-CFLAGS		:=	-g -Wall -Wno-unused-parameter -O2 -ffunction-sections -fdata-sections \
+CFLAGS		:=	-Wall -Wno-unused-parameter -Os -ffunction-sections -fdata-sections \
+				-fno-asynchronous-unwind-tables -fno-unwind-tables \
 				$(ARCH) $(DEFINES) $(INCLUDE) -D__SWITCH__
 
 CXXFLAGS	:=	$(CFLAGS) -std=gnu++20 -fno-exceptions
 
-ASFLAGS		:=	-g $(ARCH)
-LDFLAGS		:=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,--gc-sections -Wl,-Map,$(notdir $*.map)
+ASFLAGS		:=	$(ARCH)
+LDFLAGS		:=	-specs=$(DEVKITPRO)/libnx/switch.specs $(ARCH) -Wl,--gc-sections -Wl,-Map,$(notdir $*.map)
 # LDFLAGS	+=	-shared
 
 LIBS		:=	-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lnx

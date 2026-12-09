@@ -5,8 +5,6 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
-#include <fstream>
-#include <sstream>
 
 namespace sp {
 
@@ -113,16 +111,16 @@ std::vector<std::string> AppConfig::splitScanPaths() const
 bool loadConfig(AppConfig& out)
 {
     out = AppConfig{};
-    std::ifstream in(kConfigPath);
-    if (!in.is_open()) {
+    FILE* fp = std::fopen(kConfigPath, "rb");
+    if (!fp) {
         // Cria arquivo padrao na primeira execucao para facilitar a edicao no SD
         saveConfig(out);
         return false;
     }
 
-    std::string line;
-    while (std::getline(in, line)) {
-        std::string trimmed = trimString(line);
+    char rawLine[1024];
+    while (std::fgets(rawLine, sizeof(rawLine), fp) != nullptr) {
+        std::string trimmed = trimString(rawLine);
         if (trimmed.empty() || trimmed[0] == '#' || trimmed[0] == ';' || trimmed[0] == '[') {
             continue;
         }
@@ -157,40 +155,41 @@ bool loadConfig(AppConfig& out)
             out.sendTokenInCustomJson = parseBool(val, false);
         }
     }
+    std::fclose(fp);
     return true;
 }
 
 bool saveConfig(const AppConfig& cfg)
 {
     ensureParentDirs();
-    std::ofstream out(kConfigPath, std::ios::out | std::ios::trunc);
-    if (!out.is_open()) {
+    FILE* fp = std::fopen(kConfigPath, "wb");
+    if (!fp) {
         return false;
     }
 
-    out << "# SwitchPresence-OVL - Configuracao\n";
-    out << "# Caminho no SD: sdmc:/config/SwitchPresence-OVL/config.ini\n\n";
-    out << "[presence]\n";
-    out << "# Fonte da conta: auto_cardsnx | cardsnx_only | manual_config\n";
-    out << "account_source=" << AppConfig::accountSourceToString(cfg.accountSource) << "\n";
-    out << "# Caminhos extras para buscar a sessao do Discord do CardsNX (separados por ';')\n";
-    out << "cardsnx_scan_paths=" << cfg.cardsnxScanPaths << "\n";
-    out << "# URL do Discord Webhook ou endpoint JSON local/bridge\n";
-    out << "webhook_url=" << cfg.webhookUrl << "\n";
-    out << "# Token opcional de fallback (usado em manual_config ou se CardsNX nao for encontrado)\n";
-    out << "fallback_token=" << cfg.fallbackToken << "\n";
-    out << "# Modo de payload: discord_webhook | custom_json\n";
-    out << "mode=" << AppConfig::payloadModeToString(cfg.mode) << "\n";
-    out << "# Nome exibido no webhook/payload (quando nao usar o usuario do CardsNX)\n";
-    out << "username=" << cfg.username << "\n";
-    out << "# Enviar automaticamente ao abrir o overlay: 1 ou 0\n";
-    out << "auto_send_on_open=" << (cfg.autoSendOnOpen ? "1" : "0") << "\n";
-    out << "# Verificar certificado SSL (1 = estrito, 0 = permissivo p/ redes locais/Switch)\n";
-    out << "verify_ssl=" << (cfg.verifySsl ? "1" : "0") << "\n";
-    out << "# Incluir token no corpo custom_json (use apenas com bridge/servidor local confiavel): 1 ou 0\n";
-    out << "send_token_in_custom_json=" << (cfg.sendTokenInCustomJson ? "1" : "0") << "\n";
-    out.flush();
-    return out.good();
+    std::fprintf(fp, "# SwitchPresence-OVL - Configuracao\n");
+    std::fprintf(fp, "# Caminho no SD: sdmc:/config/SwitchPresence-OVL/config.ini\n\n");
+    std::fprintf(fp, "[presence]\n");
+    std::fprintf(fp, "# Fonte da conta: auto_cardsnx | cardsnx_only | manual_config\n");
+    std::fprintf(fp, "account_source=%s\n", AppConfig::accountSourceToString(cfg.accountSource));
+    std::fprintf(fp, "# Caminhos extras para buscar a sessao do Discord do CardsNX (separados por ';')\n");
+    std::fprintf(fp, "cardsnx_scan_paths=%s\n", cfg.cardsnxScanPaths.c_str());
+    std::fprintf(fp, "# URL do Discord Webhook ou endpoint JSON local/bridge\n");
+    std::fprintf(fp, "webhook_url=%s\n", cfg.webhookUrl.c_str());
+    std::fprintf(fp, "# Token opcional de fallback (usado em manual_config ou se CardsNX nao for encontrado)\n");
+    std::fprintf(fp, "fallback_token=%s\n", cfg.fallbackToken.c_str());
+    std::fprintf(fp, "# Modo de payload: discord_webhook | custom_json\n");
+    std::fprintf(fp, "mode=%s\n", AppConfig::payloadModeToString(cfg.mode));
+    std::fprintf(fp, "# Nome exibido no webhook/payload (quando nao usar o usuario do CardsNX)\n");
+    std::fprintf(fp, "username=%s\n", cfg.username.c_str());
+    std::fprintf(fp, "# Enviar automaticamente ao abrir o overlay: 1 ou 0\n");
+    std::fprintf(fp, "auto_send_on_open=%s\n", cfg.autoSendOnOpen ? "1" : "0");
+    std::fprintf(fp, "# Verificar certificado SSL (1 = estrito, 0 = permissivo p/ redes locais/Switch)\n");
+    std::fprintf(fp, "verify_ssl=%s\n", cfg.verifySsl ? "1" : "0");
+    std::fprintf(fp, "# Incluir token no corpo custom_json (use apenas com bridge/servidor local confiavel): 1 ou 0\n");
+    std::fprintf(fp, "send_token_in_custom_json=%s\n", cfg.sendTokenInCustomJson ? "1" : "0");
+    int rc = std::fclose(fp);
+    return rc == 0;
 }
 
 }  // namespace sp

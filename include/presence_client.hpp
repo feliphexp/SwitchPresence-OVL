@@ -2,6 +2,7 @@
 
 #include <switch.h>
 #include <atomic>
+#include <cstdint>
 #include <string>
 
 #include "cardsnx_scanner.hpp"
@@ -24,16 +25,12 @@ struct SendResult {
     std::string message;
 };
 
-// Cliente assincrono que executa varredura do CardsNX e HTTP POST (libcurl) em Thread da libnx
-// com SocketInitConfig enxuta para caber com folga no heap limitado do ovlloader (~4MB-6MB).
+// Cliente assincrono que executa varredura do CardsNX e HTTP POST (libcurl) em Thread da libnx.
+// Inicializa sockets/csrng/curl apenas sob demanda durante o envio HTTP para preservar o heap do ovlloader.
 class PresenceWorker {
 public:
     PresenceWorker();
     ~PresenceWorker();
-
-    // Inicializa/encerra sockets enxutos + curl global
-    bool initNetwork();
-    void exitNetwork();
 
     // Dispara tarefas em background (nao-bloqueante para a UI do Tesla)
     bool startScanCardsNX(const AppConfig& cfg);
@@ -42,6 +39,7 @@ public:
     // Leitura thread-safe do estado para a UI
     WorkerState state() const { return state_.load(); }
     bool isBusy() const { return state_.load() != WorkerState::Idle; }
+    uint32_t revision() const { return revision_.load(); }
 
     CardsNxAccount getCardsNxAccount();
     SendResult getLastResult();
@@ -64,12 +62,12 @@ private:
     std::string buildDiscordWebhookPayload(const AppConfig& cfg, const ActiveGameInfo& game, const CardsNxAccount& acc, bool offline) const;
     std::string buildCustomJsonPayload(const AppConfig& cfg, const ActiveGameInfo& game, const CardsNxAccount& acc, bool offline, const std::string& effectiveToken) const;
 
-    bool netInitialized_ = false;
     bool threadCreated_ = false;
     Thread workerThread_{};
     Mutex mutex_{};
 
     std::atomic<WorkerState> state_{WorkerState::Idle};
+    std::atomic<uint32_t> revision_{1};
     JobKind pendingJob_ = JobKind::None;
     AppConfig jobConfig_{};
     ActiveGameInfo jobGame_{};

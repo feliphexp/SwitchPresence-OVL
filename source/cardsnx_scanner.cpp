@@ -7,8 +7,6 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
-#include <fstream>
-#include <set>
 
 namespace sp {
 
@@ -308,7 +306,14 @@ bool tryParseCandidateFile(const std::string& path, CardsNxAccount& out)
     return false;
 }
 
-void collectDirCandidates(const std::string& dirPath, std::vector<std::string>& files, std::set<std::string>& seen, int depth)
+void addUniquePath(std::vector<std::string>& list, const std::string& path)
+{
+    if (std::find(list.begin(), list.end(), path) == list.end()) {
+        list.push_back(path);
+    }
+}
+
+void collectDirCandidates(const std::string& dirPath, std::vector<std::string>& files, int depth)
 {
     if (depth > 2) return;
     DIR* dir = opendir(dirPath.c_str());
@@ -335,13 +340,11 @@ void collectDirCandidates(const std::string& dirPath, std::vector<std::string>& 
                               low.find("auth") != std::string::npos ||
                               low.find("account") != std::string::npos ||
                               low.find("config") != std::string::npos)) {
-                collectDirCandidates(full, files, seen, depth + 1);
+                collectDirCandidates(full, files, depth + 1);
             }
         } else if (S_ISREG(st.st_mode) && hasSupportedExt(name)) {
-            if (seen.insert(full).second) {
-                files.push_back(full);
-                ++count;
-            }
+            addUniquePath(files, full);
+            ++count;
         }
     }
     closedir(dir);
@@ -386,7 +389,6 @@ CardsNxAccount scanCardsNxDiscordAccount(const std::vector<std::string>& extraSc
 {
     CardsNxAccount result;
     std::vector<std::string> candidateFiles;
-    std::set<std::string> seen;
 
     // 1. Arquivos oficiais exatos usados pelo CardsNX (ad3333m/CardsNX) e SwitchCord
     const char* exactFiles[] = {
@@ -400,9 +402,7 @@ CardsNxAccount scanCardsNxDiscordAccount(const std::vector<std::string>& extraSc
     };
 
     for (const char* f : exactFiles) {
-        if (seen.insert(f).second) {
-            candidateFiles.emplace_back(f);
-        }
+        addUniquePath(candidateFiles, f);
     }
 
     // 2. Diretorios padrao + diretorios configurados pelo usuario em cardsnx_scan_paths
@@ -417,14 +417,14 @@ CardsNxAccount scanCardsNxDiscordAccount(const std::vector<std::string>& extraSc
         if (p.empty()) continue;
         // Se o usuario informou um arquivo direto, testa primeiro
         if (hasSupportedExt(p)) {
-            if (seen.insert(p).second) candidateFiles.push_back(p);
+            addUniquePath(candidateFiles, p);
         } else {
             dirsToScan.push_back(p);
         }
     }
 
     for (const auto& dir : dirsToScan) {
-        collectDirCandidates(dir, candidateFiles, seen, 0);
+        collectDirCandidates(dir, candidateFiles, 0);
     }
 
     for (const auto& file : candidateFiles) {
