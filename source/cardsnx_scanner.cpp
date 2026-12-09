@@ -13,7 +13,7 @@ namespace sp {
 namespace {
 
 constexpr size_t kMaxScanFileBytes = 128 * 1024;  // 128 KB max para preservar heap do ovlloader
-constexpr int kMaxFilesPerDir      = 32;
+constexpr int kMaxFilesPerDir      = 16;
 
 std::string toLowerCopy(const std::string& s)
 {
@@ -315,7 +315,7 @@ void addUniquePath(std::vector<std::string>& list, const std::string& path)
 
 void collectDirCandidates(const std::string& dirPath, std::vector<std::string>& files, int depth)
 {
-    if (depth > 2) return;
+    if (depth > 1) return;
     DIR* dir = opendir(dirPath.c_str());
     if (!dir) return;
 
@@ -334,12 +334,11 @@ void collectDirCandidates(const std::string& dirPath, std::vector<std::string>& 
 
         if (S_ISDIR(st.st_mode)) {
             std::string low = toLowerCopy(name);
-            // Desce apenas em subpastas relevantes para evitar percorrer o SD inteiro
-            if (depth < 2 && (low.find("discord") != std::string::npos ||
+            // Desce apenas 1 nivel em subpastas relevantes para nunca travar o SD
+            if (depth < 1 && (low.find("discord") != std::string::npos ||
                               low.find("card") != std::string::npos ||
                               low.find("auth") != std::string::npos ||
-                              low.find("account") != std::string::npos ||
-                              low.find("config") != std::string::npos)) {
+                              low.find("account") != std::string::npos)) {
                 collectDirCandidates(full, files, depth + 1);
             }
         } else if (S_ISREG(st.st_mode) && hasSupportedExt(name)) {
@@ -388,9 +387,8 @@ std::string CardsNxAccount::safeUiSummary() const
 CardsNxAccount scanCardsNxDiscordAccount(const std::vector<std::string>& extraScanPaths)
 {
     CardsNxAccount result;
-    std::vector<std::string> candidateFiles;
 
-    // 1. Arquivos oficiais exatos usados pelo CardsNX (ad3333m/CardsNX) e SwitchCord
+    // 1. Testa PRIMEIRO os arquivos oficiais exatos (< 2ms, zero varredura de diretorios se encontrar!)
     const char* exactFiles[] = {
         "sdmc:/config/CardsNX/discord.json",
         "sdmc:/config/CardsNX/discord.json.bak",
@@ -402,27 +400,38 @@ CardsNxAccount scanCardsNxDiscordAccount(const std::vector<std::string>& extraSc
     };
 
     for (const char* f : exactFiles) {
-        addUniquePath(candidateFiles, f);
+        if (tryParseCandidateFile(f, result)) {
+            result.statusNote = result.safeUiSummary();
+            return result;
+        }
     }
 
-    // 2. Diretorios padrao + diretorios configurados pelo usuario em cardsnx_scan_paths
-    std::vector<std::string> dirsToScan = {
+    // 2. Se o usuario informou arquivos diretos em cardsnx_scan_paths, testa antes de abrir pastas
+    std::vector<std::string> dirsToScan;
+    const char* defaultDirs[] = {
         "sdmc:/config/CardsNX",
         "sdmc:/config/HomeNX",
         "sdmc:/switch/CardsNX",
         "sdmc:/switch/SwitchU",
         "sdmc:/CardsNX"
     };
+    for (const char* d : defaultDirs) {
+        addUniquePath(dirsToScan, d);
+    }
     for (const auto& p : extraScanPaths) {
         if (p.empty()) continue;
-        // Se o usuario informou um arquivo direto, testa primeiro
         if (hasSupportedExt(p)) {
-            addUniquePath(candidateFiles, p);
+            if (tryParseCandidateFile(p, result)) {
+                result.statusNote = result.safeUiSummary();
+                return result;
+            }
         } else {
-            dirsToScan.push_back(p);
+            addUniquePath(dirsToScan, p);
         }
     }
 
+    // 3. Fallback: varredura rasa (profundidade <= 1, max 16 arquivos/pasta)
+    std::vector<std::string> candidateFiles;
     for (const auto& dir : dirsToScan) {
         collectDirCandidates(dir, candidateFiles, 0);
     }

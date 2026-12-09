@@ -39,7 +39,7 @@ public:
 
     tsl::elm::Element* createUI() override
     {
-        auto* frame = new tsl::elm::OverlayFrame("SwitchPresence-OVL", "v1.0.1  •  CardsNX + Webhook");
+        auto* frame = new tsl::elm::OverlayFrame("SwitchPresence-OVL", "v1.0.2  •  CardsNX + Webhook");
         auto* list = new tsl::elm::List();
 
         // 1. Painel de cabecalho (usa cache pre-formatado: zero alocacoes e zero locks no draw a 60 FPS)
@@ -138,17 +138,31 @@ public:
         });
         list->addItem(itemPayloadMode_);
 
-        // 4. Rodape com caminho do arquivo de configuracao no cartao SD
+        // 4. Rodape com atalho de saida e caminho do arquivo de configuracao no cartao SD
         list->addItem(new tsl::elm::CustomDrawer([](tsl::gfx::Renderer* r, s32 x, s32 y, s32 w, s32 h) {
             (void)w;
             (void)h;
             const auto colHint = r->a({0x9, 0x9, 0xA, 0xF});
-            r->drawString("Edite no SD:", false, x + 6, y + 18, 13, colHint);
+            r->drawString("B ou +: Fechar  |  Edite no SD:", false, x + 6, y + 18, 13, colHint);
             r->drawString("sdmc:/config/SwitchPresence-OVL/config.ini", false, x + 6, y + 36, 13, colHint);
         }), 48);
 
         frame->setContent(list);
         return frame;
+    }
+
+    bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState& touchPos, HidAnalogStickState joyStickPosLeft, HidAnalogStickState joyStickPosRight) override
+    {
+        (void)keysHeld;
+        (void)touchPos;
+        (void)joyStickPosLeft;
+        (void)joyStickPosRight;
+        if (keysDown & (HidNpadButton_B | HidNpadButton_Plus)) {
+            g_worker.requestCancel();
+            tsl::goBack();
+            return true;
+        }
+        return false;
     }
 
     void update() override

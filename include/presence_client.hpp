@@ -45,6 +45,9 @@ public:
     SendResult getLastResult();
     std::string getStatusText();
 
+    // Solicita cancelamento imediato de qualquer operacao HTTP/scan em andamento
+    void requestCancel() { cancelRequested_.store(true); }
+
     // Aguarda thread em andamento terminar com seguranca antes de fechar o overlay
     void joinIfRunning();
 
@@ -68,6 +71,7 @@ private:
 
     std::atomic<WorkerState> state_{WorkerState::Idle};
     std::atomic<uint32_t> revision_{1};
+    std::atomic<bool> cancelRequested_{false};
     JobKind pendingJob_ = JobKind::None;
     AppConfig jobConfig_{};
     ActiveGameInfo jobGame_{};

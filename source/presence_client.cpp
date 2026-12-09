@@ -12,12 +12,24 @@ namespace {
 
 // Stack enxuta dedicada para a thread libnx (48 KB: seguro para libcurl + mbedTLS + scanner sem estourar heap do ovlloader)
 constexpr size_t kWorkerStackSize = 0xC000;
+// Prioridade menor que a UI do Tesla (0x2C) para nunca travar renderizacao/input no Core 3
+constexpr int kWorkerThreadPrio = 0x3B;
 
 size_t discardWriteCallback(void* ptr, size_t size, size_t nmemb, void* userdata)
 {
     (void)ptr;
     (void)userdata;
     return size * nmemb;
+}
+
+int cancelProgressCallback(void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow)
+{
+    (void)dltotal;
+    (void)dlnow;
+    (void)ultotal;
+    (void)ulnow;
+    auto* cancelFlag = static_cast<std::atomic<bool>*>(clientp);
+    return (cancelFlag && cancelFlag->load()) ? 1 : 0;
 }
 
 // Formata timestamp UTC ISO-8601 para embeds do Discord e custom_json
@@ -51,12 +63,13 @@ struct ScopedNetworkSession {
             return;
         }
 
-        // SocketInitConfig super enxuta para o heap limitado do nx-ovlloader (~2MB-6MB)
+        // SocketInitConfig enxuta para o heap limitado do nx-ovlloader (~2MB-6MB),
+        // mantendo 16 KB (0x4000) max para registros TLS/HTTPS sem travar handshake.
         SocketInitConfig sockCfg = *socketGetDefaultInitConfig();
         sockCfg.tcp_tx_buf_size     = 0x800;
         sockCfg.tcp_rx_buf_size     = 0x800;
-        sockCfg.tcp_tx_buf_max_size = 0x2000;
-        sockCfg.tcp_rx_buf_max_size = 0x2000;
+        sockCfg.tcp_tx_buf_max_size = 0x4000;
+        sockCfg.tcp_rx_buf_max_size = 0x4000;
         sockCfg.udp_tx_buf_size     = 0x800;
         sockCfg.udp_rx_buf_size     = 0x800;
         sockCfg.sb_efficiency       = 1;
@@ -105,6 +118,7 @@ PresenceWorker::~PresenceWorker()
 
 void PresenceWorker::joinIfRunning()
 {
+    cancelRequested_.store(true);
     if (threadCreated_) {
         threadWaitForExit(&workerThread_);
         threadClose(&workerThread_);
@@ -116,6 +130,7 @@ bool PresenceWorker::startScanCardsNX(const AppConfig& cfg)
 {
     if (isBusy()) return false;
     joinIfRunning();
+    cancelRequested_.store(false);
 
     mutexLock(&mutex_);
     jobConfig_ = cfg;
@@ -126,7 +141,7 @@ bool PresenceWorker::startScanCardsNX(const AppConfig& cfg)
     state_.store(WorkerState::ScanningCardsNX);
     revision_.fetch_add(1);
 
-    if (R_FAILED(threadCreate(&workerThread_, &PresenceWorker::threadEntry, this, nullptr, kWorkerStackSize, 0x2C, -2))) {
+    if (R_FAILED(threadCreate(&workerThread_, &PresenceWorker::threadEntry, this, nullptr, kWorkerStackSize, kWorkerThreadPrio, -2))) {
         state_.store(WorkerState::Idle);
         mutexLock(&mutex_);
         statusText_ = "Erro ao criar thread de scanner";
@@ -143,6 +158,7 @@ bool PresenceWorker::startSendPresence(const AppConfig& cfg, const ActiveGameInf
 {
     if (isBusy()) return false;
     joinIfRunning();
+    cancelRequested_.store(false);
 
     mutexLock(&mutex_);
     jobConfig_ = cfg;
@@ -154,7 +170,7 @@ bool PresenceWorker::startSendPresence(const AppConfig& cfg, const ActiveGameInf
     state_.store(offline ? WorkerState::SendingOffline : WorkerState::SendingOnline);
     revision_.fetch_add(1);
 
-    if (R_FAILED(threadCreate(&workerThread_, &PresenceWorker::threadEntry, this, nullptr, kWorkerStackSize, 0x2C, -2))) {
+    if (R_FAILED(threadCreate(&workerThread_, &PresenceWorker::threadEntry, this, nullptr, kWorkerStackSize, kWorkerThreadPrio, -2))) {
         state_.store(WorkerState::Idle);
         mutexLock(&mutex_);
         statusText_ = "Erro ao criar thread de rede";
@@ -364,9 +380,14 @@ SendResult PresenceWorker::performHttpPost(
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discardWriteCallback);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancelProgressCallback);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &cancelRequested_);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 6L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 4L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 8L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 5L);
     curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 4096L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, cfg.verifySsl ? 1L : 0L);

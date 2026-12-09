@@ -26,6 +26,7 @@
 #include <math.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <cwctype>
 #include <string>
@@ -388,19 +389,27 @@ namespace tsl {
                     return {};
                 hlp::ScopeGuard fsGuard([&] { fsFsClose(&fsSdmc); });
 
-                /* Open config file. */
+                /* Try Ultrahand config first, then Tesla config. */
                 FsFile fileConfig;
-                if (R_FAILED(fsFsOpenFile(&fsSdmc, CONFIG_FILE, FsOpenMode_Read, &fileConfig)))
+                const char* paths[] = { "/config/ultrahand/config.ini", CONFIG_FILE };
+                bool opened = false;
+                for (const char* path : paths) {
+                    if (R_SUCCEEDED(fsFsOpenFile(&fsSdmc, path, FsOpenMode_Read, &fileConfig))) {
+                        opened = true;
+                        break;
+                    }
+                }
+                if (!opened)
                     return {};
                 hlp::ScopeGuard fileGuard([&] { fsFileClose(&fileConfig); });
 
                 /* Get config file size. */
                 s64 configFileSize;
-                if (R_FAILED(fsFileGetSize(&fileConfig, &configFileSize)))
+                if (R_FAILED(fsFileGetSize(&fileConfig, &configFileSize)) || configFileSize <= 0 || configFileSize > 65536)
                     return {};
 
                 /* Read and parse config file. */
-                std::string configFileData(configFileSize, '\0');
+                std::string configFileData(static_cast<size_t>(configFileSize), '\0');
                 u64 readSize;
                 Result rc = fsFileRead(&fileConfig, 0, configFileData.data(), configFileSize, FsReadOption_None, &readSize);
                 if (R_FAILED(rc) || readSize != static_cast<u64>(configFileSize))
@@ -3151,6 +3160,8 @@ namespace tsl {
                 return;
 
             handled = handled | currentGui->handleInput(keysDown, keysHeld, touchPos, joyStickPosLeft, joyStickPosRight);
+            if (this->m_guiStack.empty())
+                return;
 
             if (!handled && currentFocus != nullptr) {
                 static bool shouldShake = true;
@@ -3170,8 +3181,10 @@ namespace tsl {
                     }
                     repeatTick++;
                 } else {
-                    if (keysDown & HidNpadButton_B)
+                    if (keysDown & HidNpadButton_B) {
                         this->goBack();
+                        return;
+                    }
                     repeatTick = 0;
                     shouldShake = true;
                 }
@@ -3330,11 +3343,11 @@ namespace tsl {
          *
          */
         struct SharedThreadData {
-            bool running = false;
+            std::atomic<bool> running{false};
 
             Event comboEvent = { 0 };
 
-            bool overlayOpen = false;
+            std::atomic<bool> overlayOpen{false};
 
             std::mutex dataMutex;
             u64 keysDown = 0;
@@ -3346,13 +3359,17 @@ namespace tsl {
 
 
         /**
-         * @brief Extract values from Tesla settings file
+         * @brief Extract values from Tesla/Ultrahand settings file
          *
          */
         static void parseOverlaySettings() {
             hlp::ini::IniData parsedConfig = hlp::ini::readOverlaySettings();
 
-            u64 decodedKeys = hlp::comboStringToKeys(parsedConfig["tesla"]["key_combo"]);
+            u64 decodedKeys = 0;
+            if (parsedConfig.count("ultrahand") && parsedConfig["ultrahand"].count("key_combo"))
+                decodedKeys = hlp::comboStringToKeys(parsedConfig["ultrahand"]["key_combo"]);
+            if (!decodedKeys && parsedConfig.count("tesla") && parsedConfig["tesla"].count("key_combo"))
+                decodedKeys = hlp::comboStringToKeys(parsedConfig["tesla"]["key_combo"]);
             if (decodedKeys)
                 tsl::cfg::launchCombo = decodedKeys;
         }
@@ -3394,18 +3411,22 @@ namespace tsl {
             // Parse Tesla settings
             impl::parseOverlaySettings();
 
-            // Configure input to take all controllers and up to 8
-            padConfigureInput(8, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt);
+            // Configure input for P1 and Handheld (matches libultrahand on modern HOS)
+            HidNpadIdType idList[2] = { HidNpadIdType_No1, HidNpadIdType_Handheld };
+            hidSetSupportedNpadIdType(idList, 2);
+            padConfigureInput(2, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt);
 
-            // Initialize pad
-            PadState pad;
-            padInitializeAny(&pad);
+            // Initialize pads
+            PadState padP1{}, padHandheld{};
+            padInitialize(&padP1, HidNpadIdType_No1);
+            padInitialize(&padHandheld, HidNpadIdType_Handheld);
 
             // Initialize touch screen
             hidInitializeTouchScreen();
 
             // Drop all inputs from the previous overlay
-            padUpdate(&pad);
+            padUpdate(&padP1);
+            padUpdate(&padHandheld);
 
             enum WaiterObject {
                 WaiterObject_HomeButton,
@@ -3420,27 +3441,34 @@ namespace tsl {
                 [WaiterObject_PowerButton] = waiterForEvent(&powerButtonPressEvent),
             };
 
-            while (shData->running) {
+            while (shData->running.load()) {
                 // Scan for input changes
-                padUpdate(&pad);
+                padUpdate(&padP1);
+                padUpdate(&padHandheld);
 
                 // Read in HID values
                 {
                     std::scoped_lock lock(shData->dataMutex);
 
-                    shData->keysDown = padGetButtonsDown(&pad);
-                    shData->keysHeld = padGetButtons(&pad);
-                    shData->joyStickPosLeft  = padGetStickPos(&pad, 0);
-                    shData->joyStickPosRight = padGetStickPos(&pad, 1);
+                    shData->keysDown = padGetButtonsDown(&padP1) | padGetButtonsDown(&padHandheld);
+                    shData->keysHeld = padGetButtons(&padP1) | padGetButtons(&padHandheld);
+                    auto lP1 = padGetStickPos(&padP1, 0);
+                    auto rP1 = padGetStickPos(&padP1, 1);
+                    auto lHh = padGetStickPos(&padHandheld, 0);
+                    auto rHh = padGetStickPos(&padHandheld, 1);
+                    shData->joyStickPosLeft  = (lP1.x || lP1.y) ? lP1 : lHh;
+                    shData->joyStickPosRight = (rP1.x || rP1.y) ? rP1 : rHh;
 
                     // Read in touch positions
                     if (hidGetTouchScreenStates(&shData->touchState, 1) == 0)
                         shData->touchState = { 0 };
 
-                    if (((shData->keysHeld & tsl::cfg::launchCombo) == tsl::cfg::launchCombo) && shData->keysDown & tsl::cfg::launchCombo) {
-                        if (shData->overlayOpen) {
+                    bool comboMatched =
+                        (((shData->keysHeld & tsl::cfg::launchCombo) == tsl::cfg::launchCombo) && (shData->keysDown & tsl::cfg::launchCombo));
+                    if (comboMatched) {
+                        if (shData->overlayOpen.load()) {
                             tsl::Overlay::get()->hide();
-                            shData->overlayOpen = false;
+                            shData->overlayOpen.store(false);
                         }
                         else
                             eventFire(&shData->comboEvent);
@@ -3449,13 +3477,13 @@ namespace tsl {
                     shData->keysDownPending |= shData->keysDown;
                 }
 
-                //20 ms
+                // 20 ms
                 s32 idx = 0;
                 Result rc = waitObjects(&idx, objects, WaiterObject_Count, 20'000'000ul);
                 if (R_SUCCEEDED(rc)) {
-                    if (shData->overlayOpen) {
+                    if (shData->overlayOpen.load()) {
                         tsl::Overlay::get()->hide();
-                        shData->overlayOpen = false;
+                        shData->overlayOpen.store(false);
                     }
 
                     switch (idx) {
@@ -3467,7 +3495,7 @@ namespace tsl {
                             break;
                     }
                 } else if (rc != KERNELRESULT(TimedOut)) {
-                    ASSERT_FATAL(rc);
+                    svcSleepThread(20'000'000ul);
                 }
             }
         }
@@ -3547,11 +3575,11 @@ namespace tsl {
         }
 
 
-        while (shData.running) {
+        while (shData.running.load()) {
 
             eventWait(&shData.comboEvent, UINT64_MAX);
             eventClear(&shData.comboEvent);
-            shData.overlayOpen = true;
+            shData.overlayOpen.store(true);
 
 
             hlp::requestForeground(true);
@@ -3560,22 +3588,34 @@ namespace tsl {
             overlay->clearScreen();
 
 
-            while (shData.running) {
+            while (shData.running.load()) {
                 overlay->loop();
 
+                u64 keysDownCopy = 0;
+                u64 keysHeldCopy = 0;
+                bool touchDetectedCopy = false;
+                HidTouchState touchStateCopy{};
+                HidAnalogStickState stickLeftCopy{};
+                HidAnalogStickState stickRightCopy{};
                 {
                     std::scoped_lock lock(shData.dataMutex);
-                    if (!overlay->fadeAnimationPlaying()) {
-                        overlay->handleInput(shData.keysDownPending, shData.keysHeld, shData.touchState.count, shData.touchState.touches[0], shData.joyStickPosLeft, shData.joyStickPosRight);
-                    }
+                    keysDownCopy = shData.keysDownPending;
+                    keysHeldCopy = shData.keysHeld;
+                    touchDetectedCopy = (shData.touchState.count != 0);
+                    touchStateCopy = shData.touchState.touches[0];
+                    stickLeftCopy = shData.joyStickPosLeft;
+                    stickRightCopy = shData.joyStickPosRight;
                     shData.keysDownPending = 0;
+                }
+                if (!overlay->fadeAnimationPlaying()) {
+                    overlay->handleInput(keysDownCopy, keysHeldCopy, touchDetectedCopy, touchStateCopy, stickLeftCopy, stickRightCopy);
                 }
 
                 if (overlay->shouldHide())
                     break;
 
                 if (overlay->shouldClose())
-                    shData.running = false;
+                    shData.running.store(false);
             }
 
             overlay->clearScreen();
@@ -3583,7 +3623,7 @@ namespace tsl {
 
             hlp::requestForeground(false);
 
-            shData.overlayOpen = false;
+            shData.overlayOpen.store(false);
             eventClear(&shData.comboEvent);
         }
 
@@ -3620,7 +3660,7 @@ extern "C" {
 
     u32 __nx_applet_type = AppletType_None;
     u32 __nx_fs_num_sessions = 1;
-    u32  __nx_nv_transfermem_size = 0x40000;
+    u32  __nx_nv_transfermem_size = 0x15000;
     ViLayerFlags __nx_vi_stray_layer_flags = (ViLayerFlags)0;
 
     /**
@@ -3628,24 +3668,23 @@ extern "C" {
      *
      */
     void __appInit(void) {
-        tsl::hlp::doWithSmSession([]{
-            ASSERT_FATAL(fsInitialize());
-            ASSERT_FATAL(hidInitialize());                          // Controller inputs and Touch
-            ASSERT_FATAL(setsysInitialize());                       // Settings querying
-            if (hosversionGet() == 0) {
-                SetSysFirmwareVersion fw{};
-                if (R_SUCCEEDED(setsysGetFirmwareVersion(&fw))) {
-                    hosversionSet(MAKEHOSVERSION(fw.major, fw.minor, fw.micro));
-                }
+        ASSERT_FATAL(smInitialize());
+        ASSERT_FATAL(fsInitialize());
+        ASSERT_FATAL(hidInitialize());                          // Controller inputs and Touch
+        ASSERT_FATAL(setsysInitialize());                       // Settings querying
+        if (hosversionGet() == 0) {
+            SetSysFirmwareVersion fw{};
+            if (R_SUCCEEDED(setsysGetFirmwareVersion(&fw))) {
+                hosversionSet(MAKEHOSVERSION(fw.major, fw.minor, fw.micro));
             }
-            if (hosversionAtLeast(16,0,0)) {
-                ASSERT_FATAL(plInitialize(PlServiceType_User));     // Font data. Use pl:u for 16.0.0+
-            } else {
-                ASSERT_FATAL(plInitialize(PlServiceType_System));   // Use pl:s for 15.0.1 and below to prevent qlaunch/overlaydisp session exhaustion
-            }
-            ASSERT_FATAL(pmdmntInitialize());                       // PID querying
-            ASSERT_FATAL(hidsysInitialize());                       // Focus control
-        });
+        }
+        if (hosversionAtLeast(16,0,0)) {
+            ASSERT_FATAL(plInitialize(PlServiceType_User));     // Font data. Use pl:u for 16.0.0+
+        } else {
+            ASSERT_FATAL(plInitialize(PlServiceType_System));   // Use pl:s for 15.0.1 and below to prevent qlaunch/overlaydisp session exhaustion
+        }
+        ASSERT_FATAL(pmdmntInitialize());                       // PID querying
+        ASSERT_FATAL(hidsysInitialize());                       // Focus control
     }
 
     /**
@@ -3659,6 +3698,7 @@ extern "C" {
         pmdmntExit();
         hidsysExit();
         setsysExit();
+        smExit();
     }
 
 }
