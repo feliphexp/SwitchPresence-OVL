@@ -1,6 +1,6 @@
-// SwitchPresence-OVL - Tesla / Ultrahand Overlay (.ovl)
-// Detecta o jogo ativo, reutiliza sessao Discord do CardsNX (com fallback INI)
-// e envia status via HTTP POST (JSON) sem travar a UI do Tesla Menu.
+// SwitchPresence-OVL v2.0.0 - Painel de Controle Tesla / Ultrahand (.ovl)
+// Controla o sysmodule SwitchPresence-Sys (Presence automatica no perfil do Discord usando CardsNX)
+// e mantem suporte opcional a Discord Webhook / JSON API.
 
 #define TESLA_INIT_IMPL
 #include <tesla.hpp>
@@ -11,6 +11,7 @@
 #include "json_utils.hpp"
 #include "presence_client.hpp"
 
+#include <sys/stat.h>
 #include <cstdio>
 #include <cstdint>
 #include <string>
@@ -23,6 +24,37 @@ sp::AppConfig g_config;
 sp::ActiveGameInfo g_game;
 sp::PresenceWorker g_worker;
 
+bool fileExists(const char* path)
+{
+    struct stat st{};
+    return stat(path, &st) == 0;
+}
+
+bool isSysmoduleRunning()
+{
+    u64 pid = 0;
+    return R_SUCCEEDED(pmdmntGetProcessId(&pid, sp::kSysmoduleTitleId)) && pid != 0;
+}
+
+bool isBootFlagEnabled()
+{
+    return fileExists(sp::kSysmoduleBootFlag);
+}
+
+void setBootFlag(bool enable)
+{
+    if (enable) {
+        mkdir("sdmc:/atmosphere", 0777);
+        mkdir("sdmc:/atmosphere/contents", 0777);
+        mkdir(sp::kSysmoduleDir, 0777);
+        mkdir(sp::kSysmoduleFlagsDir, 0777);
+        FILE* fp = std::fopen(sp::kSysmoduleBootFlag, "wb");
+        if (fp) std::fclose(fp);
+    } else {
+        std::remove(sp::kSysmoduleBootFlag);
+    }
+}
+
 class MainPresenceGui : public tsl::Gui {
 public:
     MainPresenceGui()
@@ -30,7 +62,6 @@ public:
         sp::loadConfig(g_config);
         g_game = sp::detectActiveGameAndBattery();
         pendingInitialScan_ = true;
-        pendingAutoSend_ = g_config.autoSendOnOpen;
         refreshUiCache(true);
     }
 
@@ -41,10 +72,10 @@ public:
 
     tsl::elm::Element* createUI() override
     {
-        auto* frame = new tsl::elm::OverlayFrame("SwitchPresence-OVL", "v1.0.4  •  CardsNX + Webhook");
+        auto* frame = new tsl::elm::OverlayFrame("SwitchPresence-OVL", "v2.0.0  •  Perfil Discord + CardsNX");
         auto* list = new tsl::elm::List();
 
-        // 1. Painel de cabecalho (usa cache pre-formatado: zero alocacoes e zero locks no draw a 60 FPS)
+        // 1. Painel de status ao vivo (zero alocacoes no draw a 60 FPS)
         list->addItem(new tsl::elm::CustomDrawer([this](tsl::gfx::Renderer* r, s32 x, s32 y, s32 w, s32 h) {
             (void)h;
             const auto colAccent  = r->a({0xC, 0x8, 0xF, 0xF});
@@ -55,17 +86,73 @@ public:
 
             r->drawString(uiGameLine_.c_str(), false, x + 6, y + 22, 19, colTitle);
             r->drawString(uiMetaLine_.c_str(), false, x + 6, y + 44, 15, colMuted);
-            r->drawString(uiPubLine_.c_str(), false, x + 6, y + 64, 14, colMuted);
-            r->drawString(uiAccLine_.c_str(), false, x + 6, y + 88, 15, uiAccFound_ ? colOk : colWarn);
-            r->drawString(uiUrlLine_.c_str(), false, x + 6, y + 108, 14, colMuted);
-            r->drawString(uiStatusLine_.c_str(), false, x + 6, y + 132, 15, colAccent);
-            r->drawRect(x + 4, y + 144, w - 8, 1, r->a({0x5, 0x3, 0x8, 0xF}));
-        }), 150);
+            r->drawString(uiAccLine_.c_str(), false, x + 6, y + 68, 15, uiAccFound_ ? colOk : colWarn);
+            r->drawString(uiSysLine_.c_str(), false, x + 6, y + 92, 15, uiSysConnected_ ? colOk : colWarn);
+            r->drawString(uiDetailLine_.c_str(), false, x + 6, y + 116, 14, colAccent);
+            r->drawRect(x + 4, y + 130, w - 8, 1, r->a({0x5, 0x3, 0x8, 0xF}));
+        }), 136);
 
-        // 2. Acoes principais
-        list->addItem(new tsl::elm::CategoryHeader("Acoes de Presence"));
+        // 2. Controle do Perfil Discord (Sysmodule automatico em 2o plano)
+        list->addItem(new tsl::elm::CategoryHeader("Perfil Discord (Automatico)"));
 
-        btnSendNow_ = new tsl::elm::ListItem("Enviar Status Agora", "Online");
+        auto* toggleSysEnabled = new tsl::elm::ToggleListItem("Presence no Perfil", g_config.sysmoduleEnabled);
+        toggleSysEnabled->setStateChangedListener([this](bool enabled) {
+            g_config.sysmoduleEnabled = enabled;
+            sp::saveConfig(g_config);
+            sp::triggerSysmoduleReload();
+            uiDetailLine_ = enabled ? "Ativando no perfil do Discord..." : "Pausando presence no perfil...";
+        });
+        list->addItem(toggleSysEnabled);
+
+        auto* toggleShowHome = new tsl::elm::ToggleListItem("Mostrar Home Menu", g_config.showHomeMenu);
+        toggleShowHome->setStateChangedListener([this](bool enabled) {
+            g_config.showHomeMenu = enabled;
+            sp::saveConfig(g_config);
+            sp::triggerSysmoduleReload();
+            uiDetailLine_ = enabled ? "Home Menu visivel no perfil" : "Home Menu oculto (so jogos)";
+        });
+        list->addItem(toggleShowHome);
+
+        auto* toggleBoot = new tsl::elm::ToggleListItem("Iniciar no Boot", isBootFlagEnabled());
+        toggleBoot->setStateChangedListener([this](bool enabled) {
+            setBootFlag(enabled);
+            uiDetailLine_ = enabled ? "boot2.flag ativado (reinicie)" : "boot2.flag removido";
+        });
+        list->addItem(toggleBoot);
+
+        btnReloadCardsNx_ = new tsl::elm::ListItem("Recarregar CardsNX", "Atualizar");
+        btnReloadCardsNx_->setClickListener([this](u64 keys) {
+            if (keys & HidNpadButton_A) {
+                sp::loadConfig(g_config);
+                g_game = sp::detectActiveGameAndBattery();
+                sp::triggerSysmoduleReload();
+                g_worker.startScanCardsNX(g_config);
+                refreshUiCache(true);
+                return true;
+            }
+            return false;
+        });
+        list->addItem(btnReloadCardsNx_);
+
+        // 3. Configuracoes e Webhook opcional
+        list->addItem(new tsl::elm::CategoryHeader("Conta e Webhook (Opcional)"));
+
+        itemAccountSource_ = new tsl::elm::ListItem("Fonte da Conta", sp::AppConfig::accountSourceLabel(g_config.accountSource));
+        itemAccountSource_->setClickListener([this](u64 keys) {
+            if (keys & HidNpadButton_A) {
+                int next = (static_cast<int>(g_config.accountSource) + 1) % 3;
+                g_config.accountSource = static_cast<sp::AccountSource>(next);
+                itemAccountSource_->setValue(sp::AppConfig::accountSourceLabel(g_config.accountSource));
+                sp::saveConfig(g_config);
+                sp::triggerSysmoduleReload();
+                refreshUiCache(true);
+                return true;
+            }
+            return false;
+        });
+        list->addItem(itemAccountSource_);
+
+        btnSendNow_ = new tsl::elm::ListItem("Enviar Webhook", "Online");
         btnSendNow_->setClickListener([this](u64 keys) {
             if (keys & HidNpadButton_A) {
                 g_game = sp::detectActiveGameAndBattery();
@@ -77,7 +164,7 @@ public:
         });
         list->addItem(btnSendNow_);
 
-        btnSendOffline_ = new tsl::elm::ListItem("Enviar Status Offline", "Offline");
+        btnSendOffline_ = new tsl::elm::ListItem("Webhook Offline", "Offline");
         btnSendOffline_->setClickListener([this](u64 keys) {
             if (keys & HidNpadButton_A) {
                 g_game = sp::detectActiveGameAndBattery();
@@ -89,44 +176,7 @@ public:
         });
         list->addItem(btnSendOffline_);
 
-        btnReloadCardsNx_ = new tsl::elm::ListItem("Recarregar CardsNX", "SD Scan");
-        btnReloadCardsNx_->setClickListener([this](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                sp::loadConfig(g_config);
-                g_game = sp::detectActiveGameAndBattery();
-                g_worker.startScanCardsNX(g_config);
-                refreshUiCache(true);
-                return true;
-            }
-            return false;
-        });
-        list->addItem(btnReloadCardsNx_);
-
-        // 3. Configuracoes persistentes (salvas automaticamente em config.ini)
-        list->addItem(new tsl::elm::CategoryHeader("Configuracoes (config.ini)"));
-
-        itemAccountSource_ = new tsl::elm::ListItem("Fonte da Conta", sp::AppConfig::accountSourceLabel(g_config.accountSource));
-        itemAccountSource_->setClickListener([this](u64 keys) {
-            if (keys & HidNpadButton_A) {
-                int next = (static_cast<int>(g_config.accountSource) + 1) % 3;
-                g_config.accountSource = static_cast<sp::AccountSource>(next);
-                itemAccountSource_->setValue(sp::AppConfig::accountSourceLabel(g_config.accountSource));
-                sp::saveConfig(g_config);
-                refreshUiCache(true);
-                return true;
-            }
-            return false;
-        });
-        list->addItem(itemAccountSource_);
-
-        auto* toggleAutoSend = new tsl::elm::ToggleListItem("Auto-enviar ao Abrir", g_config.autoSendOnOpen);
-        toggleAutoSend->setStateChangedListener([](bool enabled) {
-            g_config.autoSendOnOpen = enabled;
-            sp::saveConfig(g_config);
-        });
-        list->addItem(toggleAutoSend);
-
-        itemPayloadMode_ = new tsl::elm::ListItem("Modo de Payload", sp::AppConfig::payloadModeLabel(g_config.mode));
+        itemPayloadMode_ = new tsl::elm::ListItem("Modo Webhook", sp::AppConfig::payloadModeLabel(g_config.mode));
         itemPayloadMode_->setClickListener([this](u64 keys) {
             if (keys & HidNpadButton_A) {
                 g_config.mode = (g_config.mode == sp::PayloadMode::DiscordWebhook)
@@ -140,12 +190,12 @@ public:
         });
         list->addItem(itemPayloadMode_);
 
-        // 4. Rodape com atalho de saida e caminho do arquivo de configuracao no cartao SD
+        // 4. Rodape
         list->addItem(new tsl::elm::CustomDrawer([](tsl::gfx::Renderer* r, s32 x, s32 y, s32 w, s32 h) {
             (void)w;
             (void)h;
             const auto colHint = r->a({0x9, 0x9, 0xA, 0xF});
-            r->drawString("B ou +: Fechar  |  Edite no SD:", false, x + 6, y + 18, 13, colHint);
+            r->drawString("B ou +: Fechar  |  100% automatico via CardsNX", false, x + 6, y + 18, 13, colHint);
             r->drawString("sdmc:/config/SwitchPresence-OVL/config.ini", false, x + 6, y + 36, 13, colHint);
         }), 48);
 
@@ -169,16 +219,15 @@ public:
 
     void update() override
     {
-        // Dispara o scan inicial do CardsNX somente depois que a UI ja abriu com seguranca
         if (pendingInitialScan_) {
             pendingInitialScan_ = false;
-            if (!g_worker.startScanCardsNX(g_config) && pendingAutoSend_) {
-                pendingAutoSend_ = false;
-                g_worker.startSendPresence(g_config, g_game, false);
-            }
-        } else if (pendingAutoSend_ && !g_worker.isBusy()) {
-            pendingAutoSend_ = false;
-            g_worker.startSendPresence(g_config, g_game, false);
+            g_worker.startScanCardsNX(g_config);
+        }
+
+        // Atualiza status ao vivo do sysmodule a cada ~1 segundo (60 frames)
+        if (++statusTickCounter_ >= 60) {
+            statusTickCounter_ = 0;
+            refreshSysmoduleStatusOnly();
         }
 
         uint32_t rev = g_worker.revision();
@@ -189,9 +238,45 @@ public:
     }
 
 private:
-    void refreshUiCache(bool refreshGameAndUrl)
+    void refreshSysmoduleStatusOnly()
     {
-        if (refreshGameAndUrl) {
+        bool running = isSysmoduleRunning();
+        bool installed = fileExists(sp::kSysmoduleNspPath);
+
+        if (!installed) {
+            uiSysConnected_ = false;
+            uiSysLine_ = "Sysmodule: Nao instalado";
+            if (!g_worker.isBusy() && g_worker.getStatusText() == "Pronto") {
+                uiDetailLine_ = "Reinstale pelo FNS Updater";
+            }
+            return;
+        }
+
+        if (!running) {
+            uiSysConnected_ = false;
+            uiSysLine_ = "Sysmodule: Reinicie o Switch!";
+            if (!g_worker.isBusy() && g_worker.getStatusText() == "Pronto") {
+                uiDetailLine_ = "Apos reiniciar, ativa sozinho";
+            }
+            return;
+        }
+
+        sp::SysmoduleStatus st;
+        if (sp::loadSysmoduleStatus(st) && st.valid) {
+            uiSysConnected_ = st.connected;
+            uiSysLine_ = "Perfil: " + sp::truncateUi(st.state, 30);
+            if (!st.detail.empty() && !g_worker.isBusy()) {
+                uiDetailLine_ = sp::truncateUi(st.detail, 38);
+            }
+        } else {
+            uiSysConnected_ = false;
+            uiSysLine_ = "Perfil: Iniciando sysmodule...";
+        }
+    }
+
+    void refreshUiCache(bool refreshGame)
+    {
+        if (refreshGame) {
             uiGameLine_ = sp::truncateUi(g_game.gameName, 30);
 
             char metaBuf[96];
@@ -202,24 +287,23 @@ private:
                 std::snprintf(metaBuf, sizeof(metaBuf), "TID: %s  |  Bat: N/A", g_game.titleIdHex.c_str());
             }
             uiMetaLine_ = metaBuf;
-            uiPubLine_ = "Pub: " + sp::truncateUi(g_game.publisher, 32);
-            uiUrlLine_ = g_config.webhookUrl.empty()
-                ? "URL: (nao configurada no config.ini)"
-                : ("URL: " + sp::truncateUi(g_config.webhookUrl, 34));
         }
 
         sp::CardsNxAccount acc = g_worker.getCardsNxAccount();
         uiAccFound_ = acc.found;
         uiAccLine_ = sp::truncateUi(acc.safeUiSummary(), 38);
-        uiStatusLine_ = "Status: " + sp::truncateUi(g_worker.getStatusText(), 34);
+
+        std::string workerStatus = g_worker.getStatusText();
+        if (!workerStatus.empty() && workerStatus != "Pronto") {
+            uiDetailLine_ = sp::truncateUi(workerStatus, 38);
+        }
+
+        refreshSysmoduleStatusOnly();
 
         if (btnSendNow_) {
             switch (g_worker.state()) {
                 case sp::WorkerState::SendingOnline:
                     btnSendNow_->setValue("Enviando...");
-                    break;
-                case sp::WorkerState::ScanningCardsNX:
-                    btnSendNow_->setValue("Lendo SD...");
                     break;
                 default:
                     btnSendNow_->setValue("Online");
@@ -229,16 +313,16 @@ private:
     }
 
     bool pendingInitialScan_ = false;
-    bool pendingAutoSend_ = false;
     uint32_t lastWorkerRev_ = 0;
+    int statusTickCounter_ = 0;
 
     bool uiAccFound_ = false;
+    bool uiSysConnected_ = false;
     std::string uiGameLine_;
     std::string uiMetaLine_;
-    std::string uiPubLine_;
     std::string uiAccLine_;
-    std::string uiUrlLine_;
-    std::string uiStatusLine_;
+    std::string uiSysLine_;
+    std::string uiDetailLine_ = "Pronto";
 
     tsl::elm::ListItem* btnSendNow_ = nullptr;
     tsl::elm::ListItem* btnSendOffline_ = nullptr;
@@ -251,8 +335,6 @@ class SwitchPresenceOverlay : public tsl::Overlay {
 public:
     void initServices() override
     {
-        // libtesla ja inicializa fs, hid, pl, pmdmnt, hidsys e setsys em __appInit().
-        // Inicializa relogio UTC do libnx (__libnx_init_time) e monta sdmc:/.
         if (R_SUCCEEDED(timeInitialize())) {
             __libnx_init_time();
             timeExit();

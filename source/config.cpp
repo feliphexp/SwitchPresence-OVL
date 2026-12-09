@@ -113,7 +113,6 @@ bool loadConfig(AppConfig& out)
     out = AppConfig{};
     FILE* fp = std::fopen(kConfigPath, "rb");
     if (!fp) {
-        // Cria arquivo padrao na primeira execucao para facilitar a edicao no SD
         saveConfig(out);
         return false;
     }
@@ -130,12 +129,15 @@ bool loadConfig(AppConfig& out)
         std::string key = toLowerCopy(trimString(trimmed.substr(0, eq)));
         std::string val = trimString(trimmed.substr(eq + 1));
 
-        // Remove aspas opcionais envolvendo o valor
         if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') || (val.front() == '\'' && val.back() == '\''))) {
             val = val.substr(1, val.size() - 2);
         }
 
-        if (key == "account_source") {
+        if (key == "sysmodule_enabled") {
+            out.sysmoduleEnabled = parseBool(val, true);
+        } else if (key == "show_home_menu") {
+            out.showHomeMenu = parseBool(val, true);
+        } else if (key == "account_source") {
             out.accountSource = AppConfig::accountSourceFromString(val);
         } else if (key == "cardsnx_scan_paths") {
             if (!val.empty()) out.cardsnxScanPaths = val;
@@ -167,29 +169,89 @@ bool saveConfig(const AppConfig& cfg)
         return false;
     }
 
-    std::fprintf(fp, "# SwitchPresence-OVL - Configuracao\n");
+    std::fprintf(fp, "# SwitchPresence - Configuracao (Sysmodule + Overlay)\n");
     std::fprintf(fp, "# Caminho no SD: sdmc:/config/SwitchPresence-OVL/config.ini\n\n");
     std::fprintf(fp, "[presence]\n");
+    std::fprintf(fp, "# Ativar presence automatica no perfil do Discord via Sysmodule (1 = sim, 0 = pausado)\n");
+    std::fprintf(fp, "sysmodule_enabled=%s\n", cfg.sysmoduleEnabled ? "1" : "0");
+    std::fprintf(fp, "# Mostrar 'Home Menu' no perfil quando nenhum jogo estiver aberto (1 = sim, 0 = limpar)\n");
+    std::fprintf(fp, "show_home_menu=%s\n", cfg.showHomeMenu ? "1" : "0");
     std::fprintf(fp, "# Fonte da conta: auto_cardsnx | cardsnx_only | manual_config\n");
     std::fprintf(fp, "account_source=%s\n", AppConfig::accountSourceToString(cfg.accountSource));
     std::fprintf(fp, "# Caminhos extras para buscar a sessao do Discord do CardsNX (separados por ';')\n");
     std::fprintf(fp, "cardsnx_scan_paths=%s\n", cfg.cardsnxScanPaths.c_str());
-    std::fprintf(fp, "# URL do Discord Webhook ou endpoint JSON local/bridge\n");
-    std::fprintf(fp, "webhook_url=%s\n", cfg.webhookUrl.c_str());
     std::fprintf(fp, "# Token opcional de fallback (usado em manual_config ou se CardsNX nao for encontrado)\n");
     std::fprintf(fp, "fallback_token=%s\n", cfg.fallbackToken.c_str());
-    std::fprintf(fp, "# Modo de payload: discord_webhook | custom_json\n");
+    std::fprintf(fp, "# URL opcional de Discord Webhook ou endpoint JSON local\n");
+    std::fprintf(fp, "webhook_url=%s\n", cfg.webhookUrl.c_str());
+    std::fprintf(fp, "# Modo de payload do envio manual: discord_webhook | custom_json\n");
     std::fprintf(fp, "mode=%s\n", AppConfig::payloadModeToString(cfg.mode));
-    std::fprintf(fp, "# Nome exibido no webhook/payload (quando nao usar o usuario do CardsNX)\n");
+    std::fprintf(fp, "# Nome exibido no webhook/payload\n");
     std::fprintf(fp, "username=%s\n", cfg.username.c_str());
-    std::fprintf(fp, "# Enviar automaticamente ao abrir o overlay: 1 ou 0\n");
+    std::fprintf(fp, "# Enviar webhook automaticamente ao abrir o overlay: 1 ou 0\n");
     std::fprintf(fp, "auto_send_on_open=%s\n", cfg.autoSendOnOpen ? "1" : "0");
-    std::fprintf(fp, "# Verificar certificado SSL (1 = estrito, 0 = permissivo p/ redes locais/Switch)\n");
+    std::fprintf(fp, "# Verificar certificado SSL (0 recomendado no Switch)\n");
     std::fprintf(fp, "verify_ssl=%s\n", cfg.verifySsl ? "1" : "0");
-    std::fprintf(fp, "# Incluir token no corpo custom_json (use apenas com bridge/servidor local confiavel): 1 ou 0\n");
+    std::fprintf(fp, "# Incluir token no corpo custom_json (use apenas com bridge local confiavel): 1 ou 0\n");
     std::fprintf(fp, "send_token_in_custom_json=%s\n", cfg.sendTokenInCustomJson ? "1" : "0");
     int rc = std::fclose(fp);
     return rc == 0;
+}
+
+bool loadSysmoduleStatus(SysmoduleStatus& out)
+{
+    out = SysmoduleStatus{};
+    FILE* fp = std::fopen(kStatusPath, "rb");
+    if (!fp) return false;
+
+    char rawLine[512];
+    while (std::fgets(rawLine, sizeof(rawLine), fp) != nullptr) {
+        std::string trimmed = trimString(rawLine);
+        if (trimmed.empty()) continue;
+        size_t eq = trimmed.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = toLowerCopy(trimString(trimmed.substr(0, eq)));
+        std::string val = trimString(trimmed.substr(eq + 1));
+
+        if (key == "connected") out.connected = parseBool(val, false);
+        else if (key == "state") out.state = val;
+        else if (key == "account") out.account = val;
+        else if (key == "game") out.game = val;
+        else if (key == "tid") out.tid = val;
+        else if (key == "detail") out.detail = val;
+    }
+    std::fclose(fp);
+    out.valid = true;
+    return true;
+}
+
+bool saveSysmoduleStatus(const SysmoduleStatus& st)
+{
+    ensureParentDirs();
+    std::string tmpPath = std::string(kStatusPath) + ".tmp";
+    FILE* fp = std::fopen(tmpPath.c_str(), "wb");
+    if (!fp) return false;
+
+    std::fprintf(fp, "connected=%s\n", st.connected ? "1" : "0");
+    std::fprintf(fp, "state=%s\n", st.state.c_str());
+    std::fprintf(fp, "account=%s\n", st.account.c_str());
+    std::fprintf(fp, "game=%s\n", st.game.c_str());
+    std::fprintf(fp, "tid=%s\n", st.tid.c_str());
+    std::fprintf(fp, "detail=%s\n", st.detail.c_str());
+    if (std::fclose(fp) != 0) return false;
+
+    std::remove(kStatusPath);
+    return std::rename(tmpPath.c_str(), kStatusPath) == 0;
+}
+
+void triggerSysmoduleReload()
+{
+    ensureParentDirs();
+    FILE* fp = std::fopen(kReloadFlagPath, "wb");
+    if (fp) {
+        std::fputs("1\n", fp);
+        std::fclose(fp);
+    }
 }
 
 }  // namespace sp

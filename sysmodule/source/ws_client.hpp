@@ -1,0 +1,52 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace sp {
+
+enum class WsPollStatus {
+    NoData,
+    Message,
+    Closed,
+    Error
+};
+
+// Cliente WebSocket RFC 6455 minimalista sobre libcurl (CURLOPT_CONNECT_ONLY + ssl:s nativo do Switch).
+// Frames maiores que kMaxBufferedBytes sao drenados em streaming mantendo inicio+fim para caber em 1 MB de heap.
+class WsClient {
+public:
+    WsClient() = default;
+    ~WsClient();
+
+    WsClient(const WsClient&) = delete;
+    WsClient& operator=(const WsClient&) = delete;
+
+    bool connect(const std::string& host, int port, const std::string& path, std::string& errOut);
+    void close();
+    bool isOpen() const { return open_; }
+
+    bool sendText(const std::string& payload);
+    bool sendPong(const std::string& payload);
+    void sendClose(uint16_t code);
+
+    // Aguarda ate timeoutMs por um frame completo (trata PING/PONG/fragmentos automaticamente)
+    WsPollStatus pollMessage(int timeoutMs, std::string& outHead, std::string& outTail, bool& outTruncated, uint16_t& outCloseCode);
+
+private:
+    bool sendRawAll(const uint8_t* data, size_t len, int timeoutMs);
+    int recvRawSome(uint8_t* dst, size_t maxLen, int timeoutMs);
+    bool readExact(uint8_t* dst, size_t len, int timeoutMs);
+    bool drainAndCapture(uint64_t totalLen, std::string& headOut, std::string& tailOut, bool& truncatedOut, int timeoutMs);
+    bool sendFrame(uint8_t opcode, const uint8_t* payload, size_t len);
+
+    void* curl_ = nullptr;
+    int sockfd_ = -1;
+    bool open_ = false;
+    bool closeSent_ = false;
+
+    std::string rxBuf_;
+    size_t rxPos_ = 0;
+};
+
+}  // namespace sp
