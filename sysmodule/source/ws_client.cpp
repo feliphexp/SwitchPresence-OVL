@@ -60,6 +60,96 @@ std::string base64Encode(const uint8_t* data, size_t len)
     return out;
 }
 
+// Fallback DNS UDP direto (registro A IPv4) caso sfdnsres falhe por qualquer motivo
+bool resolveIpv4ViaUdpDns(const std::string& host, const char* dnsServerIp, struct in_addr& outAddr)
+{
+    uint8_t query[256];
+    std::memset(query, 0, sizeof(query));
+    uint16_t txId = static_cast<uint16_t>(armGetSystemTick() & 0xFFFF);
+    query[0] = static_cast<uint8_t>(txId >> 8);
+    query[1] = static_cast<uint8_t>(txId & 0xFF);
+    query[2] = 0x01;  // Standard query + recursion desired
+    query[5] = 0x01;  // QDCOUNT = 1
+
+    size_t pos = 12;
+    size_t start = 0;
+    while (start < host.size()) {
+        size_t dot = host.find('.', start);
+        if (dot == std::string::npos) dot = host.size();
+        size_t labelLen = dot - start;
+        if (labelLen == 0 || labelLen > 63 || pos + 1 + labelLen + 6 >= sizeof(query)) return false;
+        query[pos++] = static_cast<uint8_t>(labelLen);
+        std::memcpy(query + pos, host.data() + start, labelLen);
+        pos += labelLen;
+        start = dot + 1;
+    }
+    query[pos++] = 0x00;  // End of QNAME
+    query[pos++] = 0x00; query[pos++] = 0x01;  // QTYPE = A
+    query[pos++] = 0x00; query[pos++] = 0x01;  // QCLASS = IN
+
+    int udp = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (udp < 0) return false;
+
+    struct sockaddr_in srv{};
+    srv.sin_family = AF_INET;
+    srv.sin_port = htons(53);
+    if (inet_pton(AF_INET, dnsServerIp, &srv.sin_addr) != 1) {
+        ::close(udp);
+        return false;
+    }
+
+    if (::sendto(udp, query, pos, 0, reinterpret_cast<struct sockaddr*>(&srv), sizeof(srv)) < 0) {
+        ::close(udp);
+        return false;
+    }
+
+    struct pollfd pfd{};
+    pfd.fd = udp;
+    pfd.events = POLLIN;
+    if (poll(&pfd, 1, 3000) <= 0) {
+        ::close(udp);
+        return false;
+    }
+
+    uint8_t resp[512];
+    ssize_t rlen = ::recvfrom(udp, resp, sizeof(resp), 0, nullptr, nullptr);
+    ::close(udp);
+    if (rlen < 12) return false;
+
+    uint16_t anCount = (static_cast<uint16_t>(resp[6]) << 8) | resp[7];
+    if (anCount == 0) return false;
+
+    // Pula header (12) + secao Question
+    size_t p = 12;
+    while (p < static_cast<size_t>(rlen) && resp[p] != 0) {
+        if ((resp[p] & 0xC0) == 0xC0) { p += 2; goto q_done; }
+        p += 1 + resp[p];
+    }
+    ++p;  // null byte
+q_done:
+    p += 4;  // QTYPE + QCLASS
+
+    for (uint16_t i = 0; i < anCount && p + 12 <= static_cast<size_t>(rlen); ++i) {
+        if ((resp[p] & 0xC0) == 0xC0) {
+            p += 2;
+        } else {
+            while (p < static_cast<size_t>(rlen) && resp[p] != 0) p += 1 + resp[p];
+            ++p;
+        }
+        if (p + 10 > static_cast<size_t>(rlen)) break;
+        uint16_t rtype = (static_cast<uint16_t>(resp[p]) << 8) | resp[p + 1];
+        uint16_t rdlen = (static_cast<uint16_t>(resp[p + 8]) << 8) | resp[p + 9];
+        p += 10;
+        if (p + rdlen > static_cast<size_t>(rlen)) break;
+        if (rtype == 1 && rdlen == 4) {  // A record (IPv4)
+            std::memcpy(&outAddr.s_addr, resp + p, 4);
+            return true;
+        }
+        p += rdlen;
+    }
+    return false;
+}
+
 }  // namespace
 
 WsClient::~WsClient()
@@ -96,24 +186,49 @@ bool WsClient::connect(const std::string& host, int port, const std::string& pat
 {
     close();
 
-    // 1. Resolve DNS via getaddrinfo (sfdnsres)
-    struct addrinfo hints{};
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
+    // 1. Resolve DNS via getaddrinfo (com SM aberto p/ sfdnsres!) + fallback UDP DNS (1.1.1.1 / 8.8.8.8)
+    struct sockaddr_in targetAddr{};
+    targetAddr.sin_family = AF_INET;
+    targetAddr.sin_port = htons(static_cast<uint16_t>(port));
+    bool resolved = false;
+    int lastGaiRc = 0;
 
-    char portStr[16];
-    std::snprintf(portStr, sizeof(portStr), "%d", port);
+    bool smForDns = R_SUCCEEDED(smInitialize());
+    {
+        struct addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
 
-    struct addrinfo* res = nullptr;
-    if (getaddrinfo(host.c_str(), portStr, &hints, &res) != 0 || !res) {
-        errOut = "DNS falhou (gateway.discord.gg)";
+        char portStr[16];
+        std::snprintf(portStr, sizeof(portStr), "%d", port);
+
+        struct addrinfo* res = nullptr;
+        lastGaiRc = getaddrinfo(host.c_str(), portStr, &hints, &res);
+        if (lastGaiRc == 0 && res && res->ai_addr && res->ai_addrlen >= sizeof(struct sockaddr_in)) {
+            std::memcpy(&targetAddr, res->ai_addr, sizeof(struct sockaddr_in));
+            resolved = true;
+        }
+        if (res) freeaddrinfo(res);
+    }
+    if (smForDns) smExit();
+
+    if (!resolved) {
+        if (resolveIpv4ViaUdpDns(host, "1.1.1.1", targetAddr.sin_addr) ||
+            resolveIpv4ViaUdpDns(host, "8.8.8.8", targetAddr.sin_addr)) {
+            resolved = true;
+        }
+    }
+
+    if (!resolved) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "DNS falhou (%d)", lastGaiRc);
+        errOut = buf;
         return false;
     }
 
     // 2. Abre TCP com timeout nao-bloqueante (8s)
-    int fd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
-        freeaddrinfo(res);
         errOut = "socket() falhou";
         return false;
     }
@@ -121,8 +236,7 @@ bool WsClient::connect(const std::string& host, int port, const std::string& pat
     int flags = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
-    int crc = ::connect(fd, res->ai_addr, res->ai_addrlen);
-    freeaddrinfo(res);
+    int crc = ::connect(fd, reinterpret_cast<struct sockaddr*>(&targetAddr), sizeof(targetAddr));
 
     if (crc < 0 && errno != EINPROGRESS) {
         ::close(fd);
