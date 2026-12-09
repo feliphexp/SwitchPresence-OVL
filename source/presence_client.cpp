@@ -15,11 +15,29 @@ constexpr size_t kWorkerStackSize = 0xC000;
 // Prioridade menor que a UI do Tesla (0x2C) para nunca travar renderizacao/input no Core 3
 constexpr int kWorkerThreadPrio = 0x3B;
 
-size_t discardWriteCallback(void* ptr, size_t size, size_t nmemb, void* userdata)
+size_t captureErrorWriteCallback(void* ptr, size_t size, size_t nmemb, void* userdata)
 {
-    (void)ptr;
-    (void)userdata;
-    return size * nmemb;
+    size_t total = size * nmemb;
+    auto* resp = static_cast<std::string*>(userdata);
+    if (resp && ptr && resp->size() < 256) {
+        size_t take = 256 - resp->size();
+        if (total < take) take = total;
+        resp->append(static_cast<const char*>(ptr), take);
+    }
+    return total;
+}
+
+std::string extractJsonErrorMessage(const std::string& body)
+{
+    size_t pos = body.find("\"message\"");
+    if (pos == std::string::npos) return "";
+    size_t colon = body.find(':', pos + 9);
+    if (colon == std::string::npos) return "";
+    size_t q1 = body.find('"', colon + 1);
+    if (q1 == std::string::npos) return "";
+    size_t q2 = body.find('"', q1 + 1);
+    if (q2 == std::string::npos || q2 <= q1 + 1) return "";
+    return body.substr(q1 + 1, q2 - q1 - 1);
 }
 
 int cancelProgressCallback(void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow)
@@ -247,7 +265,9 @@ std::string PresenceWorker::buildDiscordWebhookPayload(
         }
     }
 
-    std::string isoTime = formatIso8601Utc(std::time(nullptr));
+    std::time_t now = std::time(nullptr);
+    bool hasValidTime = (now >= 1577836800 && now <= 4102444800);
+    std::string isoTime = hasValidTime ? formatIso8601Utc(now) : "";
     int embedColor = offline ? 0x6B7280 : (game.isHomeMenu ? 0xA855F7 : 0x7C3AED);
     std::string title = offline ? "Nintendo Switch - Offline / Encerrado" : ("Jogando: " + game.gameName);
     std::string desc = offline
@@ -258,6 +278,10 @@ std::string PresenceWorker::buildDiscordWebhookPayload(
     std::string cardsNxField = (cfg.accountSource == AccountSource::ManualConfig)
         ? "Modo Manual (INI)"
         : acc.safeUiSummary();
+
+    if (effectiveUser.size() > 80) {
+        effectiveUser.resize(80);
+    }
 
     std::string out;
     out.reserve(768);
@@ -275,9 +299,13 @@ std::string PresenceWorker::buildDiscordWebhookPayload(
     out += jsonEscape(batteryStr);
     out += "\",\"inline\":true},{\"name\":\"Conta CardsNX\",\"value\":\"";
     out += jsonEscape(cardsNxField);
-    out += "\",\"inline\":false}],\"footer\":{\"text\":\"SwitchPresence-OVL\"},\"timestamp\":\"";
-    out += isoTime;
-    out += "\"}]}";
+    out += "\",\"inline\":false}],\"footer\":{\"text\":\"SwitchPresence-OVL\"}";
+    if (hasValidTime) {
+        out += ",\"timestamp\":\"";
+        out += isoTime;
+        out += "\"";
+    }
+    out += "}]}";
     return out;
 }
 
@@ -358,8 +386,10 @@ SendResult PresenceWorker::performHttpPost(
         targetUrl = cfg.webhookUrl;
     }
 
-    if (targetUrl.empty()) {
-        res.message = "Configure webhook_url em config.ini!";
+    if (targetUrl.empty() ||
+        targetUrl.find("SEU_ID_AQUI") != std::string::npos ||
+        targetUrl.find("SEU_TOKEN_AQUI") != std::string::npos) {
+        res.message = "Edite webhook_url no config.ini!";
         return res;
     }
 
@@ -392,12 +422,16 @@ SendResult PresenceWorker::performHttpPost(
         headers = curl_slist_append(headers, authHeader.c_str());
     }
 
+    std::string respBody;
+    respBody.reserve(256);
+
     curl_easy_setopt(curl, CURLOPT_URL, targetUrl.c_str());
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discardWriteCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, captureErrorWriteCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &respBody);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancelProgressCallback);
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &cancelRequested_);
@@ -432,8 +466,13 @@ SendResult PresenceWorker::performHttpPost(
         res.ok = true;
         res.message = msg;
     } else {
+        std::string apiMsg = extractJsonErrorMessage(respBody);
         char msg[128];
-        std::snprintf(msg, sizeof(msg), "Servidor retornou HTTP %ld", httpCode);
+        if (!apiMsg.empty()) {
+            std::snprintf(msg, sizeof(msg), "HTTP %ld: %s", httpCode, apiMsg.c_str());
+        } else {
+            std::snprintf(msg, sizeof(msg), "Servidor retornou HTTP %ld", httpCode);
+        }
         res.ok = false;
         res.message = msg;
     }

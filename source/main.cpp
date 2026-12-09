@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <string>
 
+extern "C" void __libnx_init_time(void);
+
 namespace {
 
 sp::AppConfig g_config;
@@ -39,7 +41,7 @@ public:
 
     tsl::elm::Element* createUI() override
     {
-        auto* frame = new tsl::elm::OverlayFrame("SwitchPresence-OVL", "v1.0.3  •  CardsNX + Webhook");
+        auto* frame = new tsl::elm::OverlayFrame("SwitchPresence-OVL", "v1.0.4  •  CardsNX + Webhook");
         auto* list = new tsl::elm::List();
 
         // 1. Painel de cabecalho (usa cache pre-formatado: zero alocacoes e zero locks no draw a 60 FPS)
@@ -250,8 +252,11 @@ public:
     void initServices() override
     {
         // libtesla ja inicializa fs, hid, pl, pmdmnt, hidsys e setsys em __appInit().
-        // Aqui montamos o SD (necessario para sdmc:/) e inicializamos time para timestamps reais.
-        timeReady_ = R_SUCCEEDED(timeInitialize());
+        // Inicializa relogio UTC do libnx (__libnx_init_time) e monta sdmc:/.
+        if (R_SUCCEEDED(timeInitialize())) {
+            __libnx_init_time();
+            timeExit();
+        }
         sdmcMounted_ = (fsdevMountSdmc() == 0);
     }
 
@@ -262,10 +267,6 @@ public:
             fsdevUnmountAll();
             sdmcMounted_ = false;
         }
-        if (timeReady_) {
-            timeExit();
-            timeReady_ = false;
-        }
     }
 
     std::unique_ptr<tsl::Gui> loadInitialGui() override
@@ -274,7 +275,6 @@ public:
     }
 
 private:
-    bool timeReady_ = false;
     bool sdmcMounted_ = false;
 };
 
