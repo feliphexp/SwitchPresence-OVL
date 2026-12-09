@@ -164,8 +164,8 @@ struct SysServices {
             sockCfg.tcp_rx_buf_max_size = 0x4000;
             sockCfg.udp_tx_buf_size     = 0x800;
             sockCfg.udp_rx_buf_size     = 0x800;
-            sockCfg.sb_efficiency       = 1;
-            sockCfg.num_bsd_sessions    = 1;
+            sockCfg.sb_efficiency       = 2;
+            sockCfg.num_bsd_sessions    = 2;
             sockCfg.bsd_service_type    = BsdServiceType_User;
 
             if (R_SUCCEEDED(socketInitialize(&sockCfg))) {
@@ -310,6 +310,13 @@ int main(int argc, char* argv[])
             gameStartTime = std::time(nullptr);
             lastShowHome = cfg.showHomeMenu;
             lastReadyReported = false;
+
+            // Pre-busca capa do jogo ANTES de abrir o WebSocket (zero concorrencia de sockets!)
+            if (!currentGame.isHomeMenu) {
+                writeStatus(false, "Conectando Discord...", accountLabel, currentGame, "Buscando capa do jogo...");
+                gateway.prefetchGameIcon(activeToken, currentGame);
+            }
+
             writeStatus(false, "Conectando Discord...", accountLabel, currentGame);
 
             struct StepCtx {
@@ -369,6 +376,10 @@ int main(int argc, char* argv[])
             writeStatus(true,
                         (currentGame.isHomeMenu && !cfg.showHomeMenu) ? "Oculto (Home Menu)" : "Ativo no Perfil!",
                         accountLabel, currentGame);
+            // Se ainda nao tem capa em cache, busca agora e faz upgrade do icone sem bloquear antes!
+            if (!currentGame.isHomeMenu && gateway.prefetchGameIcon(activeToken, currentGame)) {
+                gateway.updatePresence(currentGame, cfg.showHomeMenu, gameStartTime);
+            }
         }
 
         now = monoMs();
@@ -384,10 +395,15 @@ int main(int argc, char* argv[])
                 currentGame = nextGame;
                 lastShowHome = cfg.showHomeMenu;
 
+                // 1) Atualiza IMEDIATAMENTE o jogo no perfil (capa nativa CDN ou logo Switch)
                 if (gateway.updatePresence(currentGame, cfg.showHomeMenu, gameStartTime)) {
                     writeStatus(true,
                                 (currentGame.isHomeMenu && !cfg.showHomeMenu) ? "Oculto (Home Menu)" : "Ativo no Perfil!",
                                 accountLabel, currentGame);
+                    // 2) Se for jogo fora da lista nativa, busca a capa real e atualiza o card!
+                    if (!currentGame.isHomeMenu && gateway.prefetchGameIcon(activeToken, currentGame)) {
+                        gateway.updatePresence(currentGame, cfg.showHomeMenu, gameStartTime);
+                    }
                 }
             }
         }

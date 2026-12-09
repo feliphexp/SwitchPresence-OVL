@@ -11,9 +11,59 @@ namespace sp {
 
 namespace {
 
-// Aplicacao publica de Rich Presence do Nintendo Switch (ja contem o logo oficial do Nintendo Switch no CDN do Discord!)
+// Aplicacao publica de Rich Presence do Nintendo Switch (ja contem o logo oficial + 32 jogos populares no CDN do Discord!)
 constexpr const char* kSwitchDiscordAppId = "637692124539650048";
 constexpr const char* kSwitchLogoAssetId  = "637734623694028833";  // "online_logo" oficial do Nintendo Switch
+
+struct BuiltinAsset {
+    uint64_t tid;
+    const char* assetId;
+};
+
+// Capas ja hospedadas diretamente no CDN do Discord para App 637692124539650048 (zero requisicao HTTPS!)
+constexpr BuiltinAsset kBuiltinAssets[] = {
+    { 0x01006F8002326000ULL, "692076455424950272" },  // Animal Crossing: New Horizons
+    { 0x01007EF00011E000ULL, "637720469331771442" },  // Zelda: Breath of the Wild
+    { 0x0100152000022000ULL, "637720469289828372" },  // Mario Kart 8 Deluxe
+    { 0x0100000000010000ULL, "637720469235302405" },  // Super Mario Odyssey
+    { 0x01006A800016E000ULL, "637720469159804928" },  // Super Smash Bros. Ultimate
+    { 0x0100ABF008968000ULL, "637734623694028833" },
+    { 0x01003A400C3DA000ULL, "637720464348676097" },  // Luigi's Mansion 3
+    { 0x0100A66003384000ULL, "637720464571236382" },  // Super Mario Party
+    { 0x010025400AECE000ULL, "637720464856317982" },  // Super Mario Maker 2
+    { 0x0100A2700A86E000ULL, "637720465548247070" },  // Pokemon Sword
+    { 0x0100D870045B6000ULL, "637720465716150292" },  // Pokemon Shield
+    { 0x010096000B3EA000ULL, "637720465917476864" },  // Zelda: Link's Awakening
+    { 0x0100679006532000ULL, "637720465938448411" },  // Fire Emblem: Three Houses
+    { 0x01008D300C50C000ULL, "637720466345164820" },  // Pokemon Let's Go Pikachu
+    { 0x010021D00812A000ULL, "637720467226230784" },  // Pokemon Let's Go Eevee
+    { 0x0100E65002BB8000ULL, "637720467524026398" },  // Splatoon 2
+    { 0x010009E001D90000ULL, "637720467603456030" },  // Xenoblade Chronicles 2
+    { 0x0100FC5009952000ULL, "637720467695992852" },  // Astral Chain
+    { 0x01005D100807A000ULL, "637720468098514974" },  // New Super Mario Bros. U Deluxe
+    { 0x0100830008426000ULL, "637720468194852914" },  // Yoshi's Crafted World
+    { 0x01006BD001E06000ULL, "637720468287389756" },  // Kirby Star Allies
+    { 0x0100D71004694000ULL, "637720468694237214" },  // Mario Tennis Aces
+    { 0x0100BA3003B70000ULL, "637720468706820132" },  // Donkey Kong Country: Tropical Freeze
+    { 0x0100187003A36000ULL, "637720468828323850" },  // Captain Toad
+    { 0x0100E46006708000ULL, "637720468857552958" },  // Bayonetta 2
+    { 0x010040600C5CE000ULL, "637720468903821312" },  // Ring Fit Adventure
+    { 0x0100618004096000ULL, "637720469105016845" },  // ARMS
+    { 0x01003FB00C5A8000ULL, "637720469243559957" },  // Tetris 99
+    { 0x01009B90006DC000ULL, "637720469251817473" },  // 1-2-Switch
+    { 0x01003BC0000A0000ULL, "637720469302280203" },  // Minecraft
+    { 0x01000320000CC000ULL, "637720469377908736" },  // Hollow Knight
+    { 0x01005EE0036EC000ULL, "637720469411201024" },  // Stardew Valley
+    { 0x01005A70096FA000ULL, "637720469415526410" },  // Fortnite
+};
+
+const char* findBuiltinAsset(uint64_t tid)
+{
+    for (const auto& entry : kBuiltinAssets) {
+        if (entry.tid == tid) return entry.assetId;
+    }
+    return nullptr;
+}
 
 uint64_t monoMs()
 {
@@ -97,40 +147,53 @@ void DiscordGateway::disconnect()
     nextHeartbeatMs_ = 0;
 }
 
-std::string DiscordGateway::resolveLargeImageAsset(const ActiveGameInfo& game)
+std::string DiscordGateway::getCachedOrBuiltinImage(const ActiveGameInfo& game) const
 {
     if (game.isHomeMenu || game.titleIdHex.size() != 16) {
         return kSwitchLogoAssetId;
     }
+    if (const char* builtin = findBuiltinAsset(game.programId)) {
+        return builtin;
+    }
     if (cachedAssetProgramId_ == game.programId && !cachedLargeImage_.empty()) {
         return cachedLargeImage_;
     }
+    return kSwitchLogoAssetId;
+}
 
-    // Busca a capa/icone oficial do jogo no tinfoil.media via Discord external-assets (mp:external/...)
+bool DiscordGateway::prefetchGameIcon(const std::string& token, const ActiveGameInfo& game)
+{
+    if (game.isHomeMenu || game.titleIdHex.size() != 16 || token.empty()) {
+        return false;
+    }
+    if (findBuiltinAsset(game.programId) != nullptr) {
+        return false;  // Ja tem capa nativa no CDN do Discord!
+    }
+    if (cachedAssetProgramId_ == game.programId) {
+        return false;  // Ja tentamos este jogo
+    }
+
+    // Marca como ja tentado para nao repetir a requisicao
+    cachedAssetProgramId_ = game.programId;
+    cachedLargeImage_ = kSwitchLogoAssetId;
+
     std::string iconUrl = "https://tinfoil.media/ti/" + game.titleIdHex + "/256/256/";
     std::string reqBody = "{\"urls\":[\"" + iconUrl + "\"]}";
     std::string path = std::string("/api/v9/applications/") + kSwitchDiscordAppId + "/external-assets";
     std::string resp;
 
-    std::string resolved = kSwitchLogoAssetId;
-    if (!activeToken_.empty() &&
-        WsClient::httpsPostJson("discord.com", 443, path, activeToken_, reqBody, resp, 5000)) {
+    // Timeout curto (2.5s) para nunca atrasar heartbeats nem travar reconexao!
+    if (WsClient::httpsPostJson("discord.com", 443, path, token, reqBody, resp, 2500)) {
         std::string extPath;
         if (extractJsonString(resp, "external_asset_path", extPath) && !extPath.empty()) {
-            if (extPath.rfind("mp:", 0) == 0) {
-                resolved = extPath;
-            } else {
-                resolved = "mp:" + extPath;
-            }
+            cachedLargeImage_ = (extPath.rfind("mp:", 0) == 0) ? extPath : ("mp:" + extPath);
+            return true;
         }
     }
-
-    cachedAssetProgramId_ = game.programId;
-    cachedLargeImage_ = resolved;
-    return resolved;
+    return false;
 }
 
-std::string DiscordGateway::buildPresenceObject(const ActiveGameInfo& game, bool showHomeMenu, std::time_t gameStartTime)
+std::string DiscordGateway::buildPresenceObject(const ActiveGameInfo& game, bool showHomeMenu, std::time_t gameStartTime) const
 {
     if (game.isHomeMenu && !showHomeMenu) {
         return "{\"since\":null,\"activities\":[],\"status\":\"online\",\"afk\":false}";
@@ -140,7 +203,7 @@ std::string DiscordGateway::buildPresenceObject(const ActiveGameInfo& game, bool
     std::string details   = game.isHomeMenu ? "Home Menu" : game.gameName;
     std::string state     = game.isHomeMenu ? "Menu Principal" : ("Nintendo Switch • " + game.publisher);
     std::string largeText = game.isHomeMenu ? "Nintendo Switch — Home Menu" : game.gameName;
-    std::string largeImg  = resolveLargeImageAsset(game);
+    std::string largeImg  = getCachedOrBuiltinImage(game);
 
     if (actName.empty()) actName = "Nintendo Switch";
     if (actName.size() > 120) actName.resize(120);
@@ -182,7 +245,7 @@ std::string DiscordGateway::buildPresenceObject(const ActiveGameInfo& game, bool
 }
 
 std::string DiscordGateway::buildIdentifyPayload(
-    const std::string& token, const ActiveGameInfo& game, bool showHomeMenu, std::time_t gameStartTime)
+    const std::string& token, const ActiveGameInfo& game, bool showHomeMenu, std::time_t gameStartTime) const
 {
     std::string presence = buildPresenceObject(game, showHomeMenu, gameStartTime);
     std::string out;
@@ -223,7 +286,6 @@ bool DiscordGateway::connectAndIdentify(
 {
     disconnect();
     outAuthFailed = false;
-    activeToken_ = token;
 
     if (token.empty()) {
         errOut = "Token vazio";
@@ -263,7 +325,7 @@ bool DiscordGateway::connectAndIdentify(
         heartbeatIntervalMs_ = 41250;
     }
 
-    // 2. Envia OP 2 (IDENTIFY) ja com a presence inicial (com logo + capa do jogo!)
+    // 2. Envia OP 2 (IDENTIFY) IMEDIATAMENTE (sem nenhuma chamada HTTP bloqueante no meio!)
     std::string identify = buildIdentifyPayload(token, initialGame, showHomeMenu, gameStartTime);
     if (!ws_.sendText(identify)) {
         errOut = "Falha ao enviar IDENTIFY";

@@ -95,7 +95,7 @@ public:
 
     tsl::elm::Element* createUI() override
     {
-        auto* frame = new tsl::elm::OverlayFrame("SwitchPresence-OVL", "v2.2.0  •  Perfil Discord + Capas");
+        auto* frame = new tsl::elm::OverlayFrame("SwitchPresence-OVL", "v2.2.1  •  Perfil Discord + Capas");
         auto* list = new tsl::elm::List();
 
         // 1. Painel de status ao vivo (zero alocacoes no draw a 60 FPS)

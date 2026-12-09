@@ -22,6 +22,10 @@ public:
     DiscordGateway() = default;
     ~DiscordGateway() { disconnect(); }
 
+    // Pre-busca a capa oficial do jogo via external-assets (sem travar IDENTIFY/WebSocket!)
+    // Retorna true se encontrou uma capa nova (mp:external/...) para este jogo.
+    bool prefetchGameIcon(const std::string& token, const ActiveGameInfo& game);
+
     bool connectAndIdentify(const std::string& token,
                             const ActiveGameInfo& initialGame,
                             bool showHomeMenu,
@@ -41,13 +45,12 @@ public:
     bool isReady() const { return ws_.isOpen() && ready_; }
 
 private:
-    std::string resolveLargeImageAsset(const ActiveGameInfo& game);
-    std::string buildPresenceObject(const ActiveGameInfo& game, bool showHomeMenu, std::time_t gameStartTime);
-    std::string buildIdentifyPayload(const std::string& token, const ActiveGameInfo& game, bool showHomeMenu, std::time_t gameStartTime);
+    std::string getCachedOrBuiltinImage(const ActiveGameInfo& game) const;
+    std::string buildPresenceObject(const ActiveGameInfo& game, bool showHomeMenu, std::time_t gameStartTime) const;
+    std::string buildIdentifyPayload(const std::string& token, const ActiveGameInfo& game, bool showHomeMenu, std::time_t gameStartTime) const;
     bool sendHeartbeat();
 
     WsClient ws_;
-    std::string activeToken_;
     uint64_t cachedAssetProgramId_ = 0;
     std::string cachedLargeImage_;
 
